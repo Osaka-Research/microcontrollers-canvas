@@ -227,8 +227,8 @@ test('frontend migrates legacy robot-canvas-v1 key to mcc-project-v1 and marks v
       pins: [{ id: 'vin', name: 'VIN', kind: 'power-input' }, { id: 'gnd', name: 'GND', kind: 'ground-input' }]
     };
     w.refreshComponentRegistry([...initialCatalog, sensor]);
-    assert.equal(w.document.documentElement.dataset.theme, 'blueprint');
-    assert.equal(w.document.querySelector('#themeMenu [data-theme="blueprint"]').getAttribute('aria-checked'), 'true');
+    assert.equal(w.document.documentElement.dataset.theme, 'studio');
+    assert.equal(w.document.querySelector('#themeMenu [data-theme="studio"]').getAttribute('aria-checked'), 'true');
     assert.equal(w.document.querySelector('#projectName').value, 'Legacy Build');
     assert.ok(w.localStorage.getItem('mcc-project-v1'));
     assert.equal(w.localStorage.getItem('robot-canvas-v1'), null);

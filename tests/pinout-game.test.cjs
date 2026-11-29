@@ -1,0 +1,99 @@
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const registry = require('../dist/component-registry.js');
+const model = require('../dist/model.js');
+const { makeNode, applyPlan } = require('../dist/game/pinout-plan.js');
+const { definitions, templates } = require('../dist/game/pinout-data.json');
+
+registry.replace(definitions);
+
+function workbench(...types) {
+  return {
+    name: 'Test workbench',
+    boards: [],
+    nodes: [makeNode('controller', 'esp8266', registry), ...types.map((type, index) => makeNode('target' + index, type, registry))],
+    wires: []
+  };
+}
+
+function wire(source, sourcePin, destination, destinationPin) {
+  return { from: { node: source, pin: sourcePin }, to: { node: destination, pin: destinationPin } };
+}
+
+function ledPlan(target = 'target0', gpio = 'D1') {
+  return {
+    summary: 'Place a resistor in series.',
+    parts: [{ id: 'support1', type: 'resistor' }],
+    directions: [],
+    wires: [
+      wire('controller', gpio, 'support1', 'a'),
+      wire('support1', 'b', target, 'anode'),
+      wire('controller', 'GND-R2', target, 'cathode')
+    ]
+  };
+}
+
+test('a helper block is staged without mutating the workbench', () => {
+  const base = workbench('led');
+  const result = applyPlan(base, 'target0', ledPlan(), registry, model);
+  assert.equal(base.nodes.length, 2);
+  assert.equal(base.wires.length, 0);
+  assert.equal(result.additions[0].type, 'resistor');
+  assert.equal(result.addedWires.length, 3);
+  assert.equal(result.addedWires[2].pin, model.espPins.findIndex(pin => pin.id === 'GND-R2'));
+  assert.equal(model.valid(result.project), true);
+});
+
+test('wiring a second block preserves earlier routes and uses a new support block', () => {
+  const first = applyPlan(workbench('led', 'led'), 'target0', ledPlan(), registry, model);
+  const second = applyPlan(first.project, 'target1', ledPlan('target1', 'D2'), registry, model);
+  assert.deepEqual(second.project.wires.slice(0, 3), first.project.wires);
+  assert.equal(second.project.wires.length, 6);
+  assert.notEqual(second.additions[0].id, first.additions[0].id);
+});
+
+test('missing pins, reserved pads, and direct LED drives are rejected', () => {
+  const base = workbench('led');
+  assert.throws(() => applyPlan(base, 'target0', ledPlan('target0', 'D20'), registry, model), /controller\.D20 is missing from the catalog/);
+  assert.throws(() => applyPlan(base, 'target0', ledPlan('target0', 'SD3'), registry, model), /controller\.SD3 \(reserved\) → support1\.a \(passive-signal\)/);
+  const direct = ledPlan();
+  direct.parts = [];
+  direct.wires.splice(0, 2, wire('controller', 'D1', 'target0', 'anode'));
+  assert.throws(() => applyPlan(base, 'target0', direct, registry, model), /current-limiting resistor/);
+});
+
+test('a 5 V echo wire cannot go directly to a NodeMCU input', () => {
+  const base = workbench('ultrasonic', 'battery');
+  const plan = {
+    summary: 'Wire an HC-SR04.',
+    parts: [],
+    directions: [{ node: 'controller', pin: 'D2', kind: 'input' }],
+    wires: [
+      wire('controller', 'D1', 'target0', 'trig'),
+      wire('target0', 'echo', 'controller', 'D2'),
+      wire('target1', 'pos', 'target0', 'vcc'),
+      wire('target1', 'neg', 'target0', 'gnd'),
+      wire('controller', 'GND-R', 'target1', 'neg')
+    ]
+  };
+  const pins = registry.get('battery').pins;
+  plan.wires[2].from.pin = pins.find(pin => pin.kind === 'power').id;
+  plan.wires[3].from.pin = pins.find(pin => pin.kind === 'ground').id;
+  plan.wires[4].to.pin = plan.wires[3].from.pin;
+  assert.throws(() => applyPlan(base, 'target0', plan, registry, model), /level shifter or resistor divider/);
+});
+
+test('unsupported paths can return a suggested part without adding wires', () => {
+  const base = workbench('ultrasonic');
+  const result = applyPlan(base, 'target0', {
+    summary: 'Add a suitable level shifter to the catalog.',
+    parts: [], directions: [], wires: []
+  }, registry, model);
+  assert.equal(result.project, base);
+  assert.deepEqual(result.addedWires, []);
+});
+
+test('bundled game circuits are valid Canvas projects', () => {
+  assert.equal(templates.length, 3);
+  for (const template of templates) assert.equal(model.valid(template.project), true, template.id);
+});

@@ -118,6 +118,55 @@ window.applyExternalProject = (project, sourceLabel = 'AI agent (MCP)') => {
   return true;
 };
 
+let activeAIStream = null;
+
+function aiRoleColumn(c) {
+  return ['mcu', 'esp8266', 'battery'].includes(c.type)
+    ? 0
+    : c.type === 'motorDriver' || ComponentRegistry.get(c.type)?.conductors?.length ? 1 : 2;
+}
+
+function aiEstHeight(c) {
+  const def = ComponentRegistry.get(c.type);
+  if (c.type === 'esp8266') return 360;
+  if (c.type === 'motorDriver') return 460;
+  return Math.max(190, 115 + (def?.pins?.length || 4) * 30);
+}
+
+function createAILayoutTracker() {
+  const rect = viewport.getBoundingClientRect();
+  const existingRight = state.nodes.length
+    ? Math.max(...state.nodes.map(n => n.x + (n.type === 'motorDriver' ? 270 : n.type === 'board' ? 300 : 190))) + 80
+    : null;
+  const baseX = existingRight !== null ? existingRight : Math.round(((rect.width / 2 - pan.x) / zoom - 280) / 10) * 10;
+  const baseY = state.nodes.length
+    ? Math.round(Math.min(...state.nodes.map(n => n.y)) / 10) * 10
+    : Math.round(((rect.height / 2 - pan.y) / zoom - 140) / 10) * 10;
+  const colY = [baseY, baseY, baseY];
+  const colX = [baseX, baseX + 270, baseX + 560];
+  return c => {
+    const col = aiRoleColumn(c);
+    const x = Math.round(colX[col] / 10) * 10;
+    const y = Math.round(colY[col] / 10) * 10;
+    colY[col] += aiEstHeight(c) + 40;
+    return { x, y };
+  };
+}
+
+function buildNodeFromPlanPart(c, def, pos) {
+  return {
+    id: uid(),
+    type: c.type,
+    ...(def.variants?.length ? { pack: c.pack } : {}),
+    x: pos.x,
+    y: pos.y,
+    modes: c.type === 'esp8266' ? RobotModel.espPins.map(() => 'low') : def.renderer === 'generic' ? def.pins.map(() => 'low') : ['blink', 'low', 'low', 'low'],
+    period: 1,
+    ...(def.pins.some(pin => pin.kind === 'bidirectional') ? { pinDirections: def.pins.map((pin, index) => pin.kind === 'bidirectional' ? (c.pinDirections?.find(item => item.pin === index)?.direction || 'input') : pin.kind) } : {}),
+    ...(c.type === 'esp8266' ? { firmware: { preset: 'blink' } } : {})
+  };
+}
+
 window.CanvasAI = {
   current() {
     return state.nodes.map((n, index) => ({
@@ -128,6 +177,84 @@ window.CanvasAI = {
       pins: RobotModel.pins(state, n).map((p, pin) => ({ pin, id: p.id, name: p.name, kind: p.kind })),
       conductors: ComponentRegistry.get(n.type)?.conductors
     }));
+  },
+  beginStream() {
+    if (pendingRestore) throw Error('Wait for the component catalog to restore your saved project.');
+    activeAIStream = {
+      baseNodes: [...state.nodes],
+      addedNodes: [],
+      addedWires: 0,
+      snapshotted: false,
+      place: createAILayoutTracker()
+    };
+  },
+  addComponent(c, definition = null) {
+    if (!activeAIStream) this.beginStream();
+    if (definition && definition.id) {
+      const definitions = new Map(ComponentRegistry.all().map(def => [def.id, def]));
+      definitions.set(definition.id, definition);
+      window.refreshComponentRegistry([...definitions.values()]);
+    }
+    const def = ComponentRegistry.get(c?.type);
+    if (!def) throw Error(`Unknown component: ${c?.type}`);
+    if (activeAIStream.addedNodes.length >= 20) throw Error('The proposed build is too large.');
+    if (state.nodes.length >= 150) throw Error('The canvas limit is 150 components. Remove a few parts first.');
+    if (c.type === 'esp8266' && state.nodes.filter(n => RobotModel.firmwareTarget(state, n)).length >= 4) {
+      throw Error('This workspace supports up to four firmware boards per project.');
+    }
+    const node = buildNodeFromPlanPart(c, def, activeAIStream.place(c));
+    const next = { ...state, nodes: [...state.nodes, node] };
+    if (!RobotModel.valid(next)) throw Error(`Component ${componentLabel(node)} did not pass canvas checks.`);
+    if (!activeAIStream.snapshotted) {
+      snapshot();
+      activeAIStream.snapshotted = true;
+    }
+    state = next;
+    activeAIStream.addedNodes.push(node);
+    selected = node.id;
+    pending = null;
+    render();
+    return { added: activeAIStream.addedNodes.length, label: componentLabel(node) };
+  },
+  addWire(w) {
+    if (!activeAIStream) return { connected: 0, skipped: true };
+    const combined = [...activeAIStream.baseNodes, ...activeAIStream.addedNodes];
+    if (!w || ![w.aComponent, w.aPin, w.bComponent, w.bPin].every(Number.isInteger) ||
+        w.aComponent < 0 || w.bComponent < 0 || w.aComponent >= combined.length || w.bComponent >= combined.length) {
+      return { connected: activeAIStream.addedWires, skipped: true };
+    }
+    const wire = RobotModel.connection(
+      state,
+      { id: combined[w.aComponent].id, pin: w.aPin },
+      { id: combined[w.bComponent].id, pin: w.bPin }
+    );
+    if (!wire) return { connected: activeAIStream.addedWires, skipped: true };
+    if (state.wires.some(existing => RobotModel.attachmentKey(state, existing) === RobotModel.attachmentKey(state, wire))) {
+      return { connected: activeAIStream.addedWires, skipped: true };
+    }
+    if (state.wires.length >= 600) return { connected: activeAIStream.addedWires, skipped: true };
+    const next = { ...state, wires: [...state.wires, wire] };
+    if (!RobotModel.valid(next)) return { connected: activeAIStream.addedWires, skipped: true };
+    if (!activeAIStream.snapshotted) {
+      snapshot();
+      activeAIStream.snapshotted = true;
+    }
+    state = next;
+    activeAIStream.addedWires++;
+    pending = null;
+    render();
+    return { connected: activeAIStream.addedWires, skipped: false };
+  },
+  endStream() {
+    const result = activeAIStream
+      ? { added: activeAIStream.addedNodes.length, connected: activeAIStream.addedWires }
+      : { added: 0, connected: 0 };
+    activeAIStream = null;
+    pending = null;
+    return result;
+  },
+  abortStream() {
+    activeAIStream = null;
   },
   apply(plan) {
     if (pendingRestore) throw Error('Wait for the component catalog to restore your saved project.');
@@ -150,37 +277,8 @@ window.CanvasAI = {
     if (plan.components.filter(c => c.type === 'esp8266').length + state.nodes.filter(n => RobotModel.firmwareTarget(state, n)).length > 4) {
       throw Error('This workspace supports up to four firmware boards per project.');
     }
-    const rect = viewport.getBoundingClientRect();
-    const existingRight = state.nodes.length ? Math.max(...state.nodes.map(n => n.x + (n.type === 'motorDriver' ? 270 : n.type === 'board' ? 300 : 190))) + 80 : null;
-    const baseX = existingRight !== null ? existingRight : Math.round(((rect.width / 2 - pan.x) / zoom - 280) / 10) * 10;
-    const baseY = state.nodes.length ? Math.round(Math.min(...state.nodes.map(n => n.y)) / 10) * 10 : Math.round(((rect.height / 2 - pan.y) / zoom - 140) / 10) * 10;
-    const colY = [baseY, baseY, baseY];
-    const colX = [baseX, baseX + 270, baseX + 560];
-    const roleColumn = c => ['mcu', 'esp8266', 'battery'].includes(c.type) ? 0 : c.type === 'motorDriver' || ComponentRegistry.get(c.type)?.conductors?.length ? 1 : 2;
-    const estHeight = c => {
-      const def = ComponentRegistry.get(c.type);
-      if (c.type === 'esp8266') return 360;
-      if (c.type === 'motorDriver') return 460;
-      return Math.max(190, 115 + (def?.pins?.length || 4) * 30);
-    };
-    const additions = plan.components.map(c => {
-      const def = ComponentRegistry.get(c.type);
-      const col = roleColumn(c);
-      const x = Math.round(colX[col] / 10) * 10;
-      const y = Math.round(colY[col] / 10) * 10;
-      colY[col] += estHeight(c) + 40;
-      return {
-        id: uid(),
-        type: c.type,
-        ...(def.variants?.length ? { pack: c.pack } : {}),
-        x,
-        y,
-        modes: c.type === 'esp8266' ? RobotModel.espPins.map(() => 'low') : def.renderer === 'generic' ? def.pins.map(() => 'low') : ['blink', 'low', 'low', 'low'],
-        period: 1,
-        ...(def.pins.some(pin => pin.kind === 'bidirectional') ? { pinDirections: def.pins.map((pin, index) => pin.kind === 'bidirectional' ? (c.pinDirections?.find(item => item.pin === index)?.direction || 'input') : pin.kind) } : {}),
-        ...(c.type === 'esp8266' ? { firmware: { preset: 'blink' } } : {})
-      };
-    });
+    const place = createAILayoutTracker();
+    const additions = plan.components.map(c => buildNodeFromPlanPart(c, ComponentRegistry.get(c.type), place(c)));
     const combined = [...state.nodes, ...additions];
     const newWires = [];
     for (const w of plan.wires) {

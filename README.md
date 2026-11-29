@@ -2,6 +2,23 @@
 
 A browser based canvas for connecting real microcontroller pins to recognizable components and exploring simple digital behavior. It is designed to explain physical connections in plain language.
 
+## Blockcraft Pinout
+
+Open **Game** from Microcontrollers Canvas or go to [the local pinout workbench](http://127.0.0.1:4173/game/pinout.html) after starting `npm start` on the device where Codex CLI is signed in. The bottom hotbar uses the Canvas component catalog. Tap a block to ask the local Codex bridge for its wiring. If a complete route needs an extra part, that block appears in the first slot. Tap the required blocks in order to draw the new wires alongside the ones already on the canvas. Tap a pad for its exact pin name and any visible wires. The bridge saves validated routes in the local catalog database. It rechecks saved routes against the catalog and available pins before asking Codex. Set `MCC_PINOUT_CODEX_MODEL` if you want the game to use a different model from your Codex CLI default.
+
+When a hotbar search has no matches or Codex needs a missing part, the game shows the part name and search links for the web, Adafruit, and Pololu. Open a result in a new tab and paste its Adafruit or Pololu product URL into **Submit to scraper**. Canvas passes that product to its existing supplier worker. A completed, source-backed pinout appears in the first hotbar slot and the local catalog. The hotbar checks for catalog updates every five seconds while the game is visible. Catalog search misses and missing-part suggestions are saved locally and can be read at `/api/catalog/missing`.
+
+Run `npm run worker:missing-parts -- --watch` to have Codex look up recorded requests in the background. The Adafruit or Pololu worker checks each match before it appears in the local catalog. Swipe or drag the empty canvas to pan. Drag a placed block by its title or photo to move it with its wires.
+
+The circuit menu also includes Canvas template challenges. They use prepared routes and work on static hosting. The game shows connections; it does not simulate current, voltage, or timing.
+
+
+## Engineering drafting mode
+
+Open **Drafting** from the left activity bar for a separate 2D engineering sheet alongside the circuit canvas. Geometry is stored in millimetres (1 SVG unit = 1 mm), with a 1 mm snap grid, A4/A3 landscape sheets, line/rectangle/circle tools, linear dimensions, editable numeric properties, local autosave, JSON project save, and SVG export. The SVG is the view and export format; the saved drawing model retains numeric millimetre coordinates so zooming does not alter dimensions.
+
+The drafting chat calls the local Codex CLI through the existing MCC local server. Start it with `npm start` in Termux and open `http://127.0.0.1:4173`; the panel shows whether Codex is available. Chat requests include the current drawing geometry, and Codex can append editable millimetre geometry. Requests run with Codex's read-only sandbox; its drawing actions are applied to this sheet in the browser. If you ask for unspecified sizes, it should ask before assuming them. Exported SVG is editable in vector editors; use the JSON file to retain the full editable drawing data.
+
 ## Components
 
 - **NodeMCU DevKit v1.0 (ESP-12E)** shows both 15-pin headers: D0–D8, RX/TX, A0, VIN, EN, RST, duplicate 3V3/GND, and the six SD/flash pads (visible but reserved). Each usable pad is a wire endpoint. GPIO uses 3.3 V logic; it is not 5 V tolerant and cannot directly power motors or servos. See the [open hardware design and pin map](https://github.com/nodemcu/nodemcu-devkit-v1.0).

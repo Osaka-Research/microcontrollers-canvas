@@ -19,7 +19,8 @@ const RobotModel=(()=>{
  const isGroundKind=k=>k==='ground'||k==='ground-input'||k==='passive-ground';
  const targetKey=w=>w.to+':'+(w.toPin??0);
  const passiveKinds=new Map([['passive-signal','output'],['passive-power','power'],['passive-ground','ground']]);
- function isCell(s,n){if(!n)return false;const ps=pins(s,n);return ps.length===2&&ps.some(p=>p.kind==='power')&&ps.some(p=>p.kind==='ground')}
+ function isTwoTerminalSupply(s,n){const ps=pins(s,n);return ps.length===2&&ps.some(p=>p.kind==='power')&&ps.some(p=>p.kind==='ground')}
+ function isCell(s,n){return isTwoTerminalSupply(s,n)&&ComponentRegistry.get(n.type)?.seriesCapable!==false}
  function isSeriesCellWire(s,w){const a=s.nodes.find(n=>n.id===w.from),b=s.nodes.find(n=>n.id===w.to);return isCell(s,a)&&isCell(s,b)&&kind(s,a,w.pin)==='power'&&kind(s,b,w.toPin??0)==='ground'}
  function attachmentKey(s,w){
   if(isSeriesCellWire(s,w))return targetKey(w);
@@ -187,7 +188,11 @@ const RobotModel=(()=>{
  }
  function directionsValid(s,n){
   if(n.pinDirections===undefined)return true;
-  if(n.type==='esp8266')return true;
+  if(n.type==='esp8266'){
+   const defs=espPinDefs();
+   return Array.isArray(n.pinDirections)&&n.pinDirections.length===defs.length&&
+    n.pinDirections.every((k,i)=>defs[i].gpio!=null?['input','output'].includes(k):k===defs[i].kind);
+  }
   const definitions=ComponentRegistry.get(n.type)?.pins||[];
   return Array.isArray(n.pinDirections)&&n.pinDirections.length===definitions.length&&
    n.pinDirections.every((direction,index)=>definitions[index].kind==='bidirectional'
@@ -196,7 +201,7 @@ const RobotModel=(()=>{
  function valid(s){
   if(!s||!text(s.name,60)||!Array.isArray(s.nodes)||s.nodes.length>150||!Array.isArray(s.wires)||s.wires.length>600)return false;
   const boards=s.boards??[];if(!Array.isArray(boards)||boards.length>32||!boards.every(boardValid)||!unique(boards.map(b=>b.id))||boards.reduce((sum,b)=>sum+b.image.length,0)>3000000)return false;
-  if(!s.nodes.every(n=>n&&id(n.id)&&ComponentRegistry.types().includes(n.type)&&Number.isFinite(n.x)&&Math.abs(n.x)<100000&&Number.isFinite(n.y)&&Math.abs(n.y)<100000&&Array.isArray(n.modes)&&(n.type==='board'?n.modes.length===board(s,n)?.pins.length:n.type==='esp8266'?n.modes.length===espPinDefs().length:ComponentRegistry.get(n.type)?.renderer==='generic'?[4,pins(s,n).length].includes(n.modes.length):n.modes.length===4)&&n.modes.every(m=>['low','high','blink'].includes(m))&&Number.isFinite(n.period)&&n.period>=.2&&n.period<=5&&(n.distanceCm===undefined||(Number.isFinite(n.distanceCm)&&n.distanceCm>=2&&n.distanceCm<=400))&&(n.value===undefined||(Number.isFinite(n.value)&&n.value>=0&&n.value<=1))&&(n.ohms===undefined||(Number.isFinite(n.ohms)&&n.ohms>=1&&n.ohms<=10000000))&&(n.pressed===undefined||typeof n.pressed==='boolean')&&(n.latched===undefined||typeof n.latched==='boolean')&&(n.muted===undefined||typeof n.muted==='boolean')&&firmwareValid(n.firmware)&&(n.pinDirections===undefined||(n.type==='esp8266'&&Array.isArray(n.pinDirections)&&n.pinDirections.length===espPinDefs().length&&n.pinDirections.every((k,i)=>espPinDefs()[i].gpio!=null?['input','output'].includes(k):k===espPinDefs()[i].kind)))&&(n.type!=='board'||!!board(s,n))&&directionsValid(s,n)))return false;
+  if(!s.nodes.every(n=>n&&id(n.id)&&ComponentRegistry.types().includes(n.type)&&Number.isFinite(n.x)&&Math.abs(n.x)<100000&&Number.isFinite(n.y)&&Math.abs(n.y)<100000&&Array.isArray(n.modes)&&(n.type==='board'?n.modes.length===board(s,n)?.pins.length:n.type==='esp8266'?n.modes.length===espPinDefs().length:ComponentRegistry.get(n.type)?.renderer==='generic'?[4,pins(s,n).length].includes(n.modes.length):n.modes.length===4)&&n.modes.every(m=>['low','high','blink'].includes(m))&&Number.isFinite(n.period)&&n.period>=.2&&n.period<=5&&(n.distanceCm===undefined||(Number.isFinite(n.distanceCm)&&n.distanceCm>=2&&n.distanceCm<=400))&&(n.value===undefined||(Number.isFinite(n.value)&&n.value>=0&&n.value<=1))&&(n.ohms===undefined||(Number.isFinite(n.ohms)&&n.ohms>=1&&n.ohms<=10000000))&&(n.pressed===undefined||typeof n.pressed==='boolean')&&(n.latched===undefined||typeof n.latched==='boolean')&&(n.muted===undefined||typeof n.muted==='boolean')&&firmwareValid(n.firmware)&&(n.type!=='board'||!!board(s,n))&&directionsValid(s,n)))return false;
   if(s.nodes.filter(n=>firmwareTarget(s,n)).length>4||s.nodes.reduce((sum,n)=>sum+(n.firmware?.b64?.length||0),0)>3000000)return false;
   return unique(s.nodes.map(n=>n.id))&&s.wires.every(w=>wireValid(s,w))&&unique(s.wires.map(w=>attachmentKey(s,w)))&&!!passiveNetwork(s,s.wires)&&!!seriesNetwork(s,s.wires);
  }
@@ -286,7 +291,7 @@ const RobotModel=(()=>{
     const src=sourceNode(n,0);
     const directWire=s.wires.find(w=>w.to===n.id&&(w.toPin??0)===0);
     const viaResistor=directWire&&byId.get(directWire.from)?.type==='resistor';
-    if(isCell(s,src)&&!viaResistor)issues.push({severity:'warning',nodeId:n.id,title:'LED wired directly to battery',detail:'Add a series current-limiting resistor (for example 220 Ω at 3.3 V) so the LED does not burn out.'});
+    if(isTwoTerminalSupply(s,src)&&!viaResistor)issues.push({severity:'warning',nodeId:n.id,title:isCell(s,src)?'LED wired directly to battery':'LED wired directly to power supply',detail:'Add a series current-limiting resistor (for example 220 Ω at 3.3 V) so the LED does not burn out.'});
     else if(src&&!viaResistor&&(src.type==='mcu'||src.type==='esp8266'||src.type==='board'))issues.push({severity:'info',nodeId:n.id,title:'Remember a series resistor on real hardware',detail:'A 5 mm red LED needs a current-limiting resistor (around 220 Ω for 3.3 V GPIO) in a physical circuit.'});
    }else if(n.type==='motor'){
     const s0=sourceNode(n,0),s1=sourceNode(n,1);

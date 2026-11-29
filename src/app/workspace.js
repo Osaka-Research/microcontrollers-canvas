@@ -249,16 +249,16 @@ window.setChatOpen = setChatOpen;
 const themeKey = 'microcontrollers-canvas-theme';
 const themeMenu = $('#themeMenu');
 const themeButton = $('#themeButton');
-const themeColors = { blueprint: '#0b2545', light: '#f8faf9', dark: '#1e1e1e', 'high-contrast': '#000000' };
+const themeColors = { studio: '#f6f5f1', light: '#f8faf9', dark: '#1e1e1e', blueprint: '#0b2545', 'high-contrast': '#000000' };
 function setTheme(theme, persist = true) {
-  if (!['blueprint', 'light', 'dark', 'high-contrast'].includes(theme)) theme = 'blueprint';
+  if (!['studio', 'light', 'dark', 'blueprint', 'high-contrast'].includes(theme)) theme = 'studio';
   document.documentElement.dataset.theme = theme;
   const meta = document.querySelector('meta[name="theme-color"]');
   if (meta) meta.setAttribute('content', themeColors[theme]);
   themeMenu.querySelectorAll('[data-theme]').forEach(button => button.setAttribute('aria-checked', String(button.dataset.theme === theme)));
   if (persist) try { localStorage.setItem(themeKey, theme); } catch {}
 }
-try { setTheme(localStorage.getItem(themeKey) || 'blueprint', false); } catch { setTheme('blueprint', false); }
+try { setTheme(localStorage.getItem(themeKey) || 'studio', false); } catch { setTheme('studio', false); }
 themeButton.onclick = e => {
   e.stopPropagation();
   themeMenu.hidden = !themeMenu.hidden;

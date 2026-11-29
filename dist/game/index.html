@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; object-src 'none'; base-uri 'self'">
+<meta name="theme-color" content="#101418">
+<title>MCC Blockcraft — build circuits block by block</title>
+<link rel="stylesheet" href="game.css?v=1">
+</head>
+<body>
+<canvas id="view" aria-label="3D block world"></canvas>
+<div id="crosshair" aria-hidden="true"></div>
+
+<header id="topbar">
+  <a href="../index.html" class="tb" title="Back to Microcontrollers Canvas">← Canvas</a>
+  <a href="pinout.html" class="tb">Pinout Lab</a>
+  <span class="brand">MCC <b>Blockcraft</b></span>
+  <span class="spacer"></span>
+  <button id="btnInv" class="tb" title="All blocks (E)">▦ Blocks</button>
+  <button id="btnTime" class="tb" title="Skip to day / night (T)">☀︎/☾</button>
+  <button id="btnSave" class="tb" title="Save world">💾</button>
+  <button id="btnReset" class="tb" title="New world">⟲</button>
+  <button id="btnHelp" class="tb" title="How to play">?</button>
+</header>
+
+<aside id="info" hidden aria-live="polite">
+  <div class="row"><span class="name"></span><span class="state"></span></div>
+  <p class="desc"></p>
+  <p class="real"></p>
+</aside>
+
+<div id="bottom">
+  <div id="selName"></div>
+  <nav id="hotbar" aria-label="Hotbar"></nav>
+</div>
+
+<div id="touchUi" aria-hidden="true">
+  <div id="stick"><div id="knob"></div></div>
+  <div id="touchButtons">
+    <button id="btnBreak" title="Break block at crosshair">⛏</button>
+    <button id="btnPlace" title="Place / use at crosshair">▣</button>
+    <button id="btnFly" title="Toggle flying">✈</button>
+    <button id="btnDown" title="Fly down">▼</button>
+    <button id="btnJump" title="Jump / fly up">▲</button>
+  </div>
+</div>
+
+<div id="toast" role="status"></div>
+
+<section id="start">
+  <div class="card">
+    <h1>MCC <b>Blockcraft</b></h1>
+    <p class="tag">A block world where the blocks are electronics. Wire batteries, switches, an ESP8266 and logic chips to LEDs and buzzers — circuits work like redstone.</p>
+    <p id="startText"></p>
+    <button class="play">▶ Play</button>
+    <p class="note">Start at the green circuit-board area in front of you: six example circuits are already built. Flip the switches and press the button!</p>
+  </div>
+</section>
+
+<dialog id="inventory" aria-labelledby="invTitle">
+  <div class="dlg-head"><h2 id="invTitle">Blocks</h2><button data-close aria-label="Close">×</button></div>
+  <p class="hint">Pick a block for the selected hotbar slot.</p>
+  <h3>⚡ Electronics</h3>
+  <div id="invElec" class="inv-grid"></div>
+  <h3>🧱 Building</h3>
+  <div id="invBuild" class="inv-grid"></div>
+</dialog>
+
+<dialog id="help" aria-labelledby="helpTitle">
+  <div class="dlg-head"><h2 id="helpTitle">How to play</h2><button data-close aria-label="Close">×</button></div>
+  <h3>Controls</h3>
+  <table>
+    <tr><th></th><th>Computer</th><th>Phone / tablet</th></tr>
+    <tr><td>Move</td><td>W A S D</td><td>Left joystick (walks up steps automatically)</td></tr>
+    <tr><td>Look</td><td>Mouse</td><td>Drag on the screen</td></tr>
+    <tr><td>Place / use</td><td>Right-click</td><td>Tap a block, or ▣</td></tr>
+    <tr><td>Break</td><td>Left-click</td><td>Press and hold a block, or ⛏</td></tr>
+    <tr><td>Jump / fly</td><td>Space · double-tap Space or F to fly · Shift to go down</td><td>▲ · ✈ toggles flying · ▼ goes down</td></tr>
+    <tr><td>Choose block</td><td>1–9, mouse wheel, middle-click to copy, E for all blocks</td><td>Tap the hotbar · ▦ Blocks</td></tr>
+    <tr><td>Day / night</td><td>T</td><td>☀︎/☾</td></tr>
+  </table>
+  <h3>Building circuits</h3>
+  <ul>
+    <li><b>Power sources</b> (battery, switch, button, ESP8266, light sensor) send an ON signal to everything they touch.</li>
+    <li><b>Jumper wires</b> carry the signal along. They connect to touching wires, and one step up or down.</li>
+    <li><b>LEDs</b> and <b>buzzers</b> turn on when a powered wire or source touches them. An LED does not pass the signal on.</li>
+    <li>The <b>NOT gate</b> faces the way you look when placing it. The signal goes in at the back and comes out at the arrow — flipped. Feed its output back to its input to make a fast blinker!</li>
+    <li>Hold Shift while right-clicking to place a block onto a switch or button instead of flipping it.</li>
+  </ul>
+  <p class="note"><b>What this game does not do:</b> it only shows ON/OFF signals, like redstone. It does not calculate voltage, current, resistance or heat, and it skips ground wires and resistors. Look at any electronics block to read how the real part is wired safely. To design a real circuit, use the main <a href="../index.html">Microcontrollers Canvas</a>.</p>
+  <p class="note">Your world saves automatically on this device.</p>
+</dialog>
+
+<script src="world.js?v=1"></script>
+<script src="textures.js?v=1"></script>
+<script src="game.js?v=1"></script>
+</body>
+</html>

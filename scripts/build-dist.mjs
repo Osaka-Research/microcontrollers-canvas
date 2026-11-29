@@ -13,7 +13,8 @@ const modules = [
   'src/app/render.js',
   'src/app/inspector.js',
   'src/app/workspace.js',
-  'src/app/templates-ai.js'
+  'src/app/templates-ai.js',
+  'src/app/drafting.js'
 ];
 
 const banner = `// Generated from src/app/*.js via "npm run build". Edit files in src/app/ instead.\n'use strict';\n`;

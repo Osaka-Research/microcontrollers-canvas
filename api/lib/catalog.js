@@ -52,8 +52,20 @@ function localDefinitions() {
 
   const db = new DatabaseSync(dbPath, { readOnly: true });
   try {
+    let pololuById = null;
+    try {
+      const hasPololu = db.prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'pololu_products'`).get();
+      if (hasPololu) {
+        pololuById = new Map(
+          db.prepare(`SELECT product_id, product_url, raw_json FROM pololu_products`).all()
+            .map(r => [String(r.product_id), r])
+        );
+      }
+    } catch { /* pololu_products table is optional */ }
+
     const rows = db.prepare(`SELECT c.definition, p.raw_json FROM component_catalog c
       LEFT JOIN adafruit_products p ON p.product_id = json_extract(c.definition, '$.sourceProductId')
+        AND c.id LIKE 'adafruit-%'
       WHERE c.status IN ('draft', 'published')
       AND json_array_length(json_extract(c.definition, '$.pins')) > 0
       AND json_extract(c.definition, '$.needsPinoutResearch') = 0`).all();
@@ -70,6 +82,19 @@ function localDefinitions() {
           manufacturer: product.product_manufacturer || '',
           url: product.product_url || definition.productUrl || ''
         };
+      } else if (pololuById && String(definition.id || '').startsWith('pololu-')) {
+        const pRow = pololuById.get(String(definition.sourceProductId || definition.id.slice('pololu-'.length)));
+        if (pRow) {
+          const product = pRow.raw_json ? JSON.parse(String(pRow.raw_json)) : {};
+          definition.productDetails = {
+            price: product.price || '',
+            stock: product.status || '',
+            model: product.product_id ? `Pololu #${product.product_id}` : '',
+            mpn: product.product_id ? String(product.product_id) : '',
+            manufacturer: product.brand || 'Pololu',
+            url: pRow.product_url || definition.productUrl || ''
+          };
+        }
       }
       definition.enabled = true;
       definitions.set(definition.id, definition);
@@ -85,8 +110,15 @@ function localDefinitions() {
   for (const definition of ready) {
     if (definition.visual?.assetUrl?.startsWith('/local-assets/')) continue;
     const localPath = definition.localImagePath || definition.visual?.assetUrl || '';
-    const match = String(localPath).match(/(?:images(?:-cropped)?\/)?(\d+)\.jpg$/);
-    if (match) definition.visual = { ...(definition.visual || {}), assetUrl: `/local-assets/${match[1]}.jpg` };
+    if (String(definition.id).startsWith('pololu-')) {
+      const pololuMatch = String(localPath).match(/(?:images(?:-cropped)?\/)?(\d+)\.(jpg|jpeg|png|webp)$/i);
+      if (pololuMatch) {
+        definition.visual = { ...(definition.visual || {}), assetUrl: `/local-assets/pololu-${pololuMatch[1]}.${pololuMatch[2].toLowerCase()}` };
+      }
+      continue;
+    }
+    const match = String(localPath).match(/(?:images(?:-cropped)?\/)?(\d+)\.(jpg|png|webp)$/i);
+    if (match) definition.visual = { ...(definition.visual || {}), assetUrl: `/local-assets/${match[1]}.${match[2].toLowerCase()}` };
   }
   localCatalogCache = { key: stamp, definitions: ready };
   return ready;

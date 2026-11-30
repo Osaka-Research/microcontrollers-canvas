@@ -111,6 +111,26 @@ npx vercel dev
 
 Open the local URL shown by Vercel. For a static-only host, configure the backend URL in `dist/ai-config.js` so the editor can load its catalog and send build requests.
 
+## Quick hosting options
+
+Both options below provide a stable provider subdomain, so you do not need to buy a domain. Dashboard deployment uses your GitHub connection; you do not need a hosting-provider API key.
+
+### Vercel — recommended for the full app
+
+1. Import this GitHub repository into Vercel.
+2. Set the project root to `projects/microcontrollers-canvas` if importing from a monorepo; for this standalone repository, use the repository root.
+3. Set the build command to `npm run build` and the output directory to `dist`.
+4. Add `SUPABASE_URL` and `SUPABASE_SECRET_KEY` in the Vercel project's environment settings to enable the hosted component catalog. Keep the Supabase secret server-side. Set `CANVAS_ORIGIN` to the exact deployed site origin if you configure origin checks.
+5. Deploy. Vercel assigns a stable `*.vercel.app` address. The `/api/build` serverless endpoint is included with the app.
+
+The Canvas preview itself does not need an API key. The AI builder asks for an OpenAI or Gemini key when you use that feature; those are separate from the hosting credentials. Vercel also offers a connected-GitHub deployment flow and assigns each project a `vercel.app` address: [deploy from Git](https://vercel.com/docs/git) · [project domains](https://vercel.com/docs/domains/working-with-domains).
+
+### Render — simple Node web service
+
+Connect the repository in the Render dashboard and create a **Web Service**. Use `npm install && npm run build:siwc && npm run build` for the build command and `HOST=0.0.0.0 npm start` for the start command. If this project is inside a larger repository, set the root directory to `projects/microcontrollers-canvas`. Add the same Supabase variables above for a hosted catalog. Render assigns a stable `*.onrender.com` URL without a custom domain. Its free web services sleep after 15 minutes without traffic and can take about a minute to wake; their local files are temporary, so use Supabase for catalog data rather than relying on a local SQLite database. See [Render's first deploy guide](https://render.com/docs/your-first-deploy) and [free service limits](https://render.com/docs/free).
+
+For a static-only site, the existing [GitHub Pages deployment](#github-pages) already has a stable URL, but Pages cannot run the `/api/build` endpoint. Point `dist/ai-config.js` at a separately deployed backend to enable AI requests.
+
 ## GitHub Pages
 
 Live site: [MCC — Microcontrollers Canvas](https://osaka-research.github.io/microcontrollers-canvas/).

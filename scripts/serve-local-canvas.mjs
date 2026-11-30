@@ -24,6 +24,7 @@ const componentsHandler = require('../api/components.js');
 const templatesHandler = require('../api/templates.js');
 const projectsHandler = require('../api/projects.js');
 const buildHandler = require('../api/build.js');
+const deployVercelHandler = require('../api/deploy/vercel.js');
 const { publishedCatalog, invalidateLocalCache } = require('../api/lib/catalog.js');
 const { checkLocalRequest } = require('../api/lib/local-guard.js');
 const pinoutRegistry = require('../dist/component-registry.js');
@@ -254,6 +255,7 @@ const server = http.createServer(async (req, res) => {
   if (url.pathname === '/api/components') return api(componentsHandler, req, res, url.pathname);
   if (url.pathname === '/api/templates') return api(templatesHandler, req, res, url.pathname);
   if (url.pathname === '/api/projects') return api(projectsHandler, req, res, url.pathname);
+  if (url.pathname === '/api/deploy/vercel') return api(deployVercelHandler, req, res, url.pathname);
   if (url.pathname === '/api/codex/status' && req.method === 'GET') {
     const version = await codexVersion();
     return send(res, version ? 200 : 503, version ? {

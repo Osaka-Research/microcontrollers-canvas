@@ -17,16 +17,6 @@
   const workbench = 'codex';
   const starterTypes = ['led', 'servo', 'motor', 'ultrasonic', 'pushbutton', 'motorDriver', 'battery', 'resistor'];
   const wireColors = { signal: '#ffca6c', power: '#ff8a7d', ground: '#82cffa' };
-  const buildExamples = {
-    ultrasonic: 'Mount the sensor above a bin and measure the distance to its contents to tell when it is getting full.',
-    servo: 'Use the servo to open and close a small model gate.',
-    motor: 'Drive the wheels of a small robot with the motor.',
-    led: 'Use the LED to show when a device has power or needs attention.',
-    'traffic-lights': 'Use the red, yellow, and green LEDs to control traffic at a model intersection.',
-    'pan-tilt-camera-gimbal': 'Aim a small camera left, right, up, and down to follow activity on a workbench.',
-    'rc-car-2wd': 'Steer a small rover by driving its left and right wheels independently.'
-  };
-
   let catalog = [];
   let demos = [];
   let missions = new Map();
@@ -35,6 +25,7 @@
   let selection;
   let selectedPin;
   let bridgeReady = false;
+  let useImagesAvailable = false;
   let scraperAvailable = false;
   let missingHistoryAvailable = false;
   let searchLogTimer = 0;
@@ -56,7 +47,8 @@
   const pads = new Map();
   const cards = new Map();
   const positions = new Map();
-  const routeExamples = new Map();
+  const useImages = new WeakMap();
+  let useImageRequest = null;
   const transforms = new WeakMap();
   let drag = null;
   let clickAfterDrag = null;
@@ -473,19 +465,62 @@
     $('hotbarHint').textContent = hint;
   }
 
+  function renderUseImage() {
+    if (!$('buildUses').open || !project) return;
+    const result = useImages.get(project);
+    const image = $('useImage');
+    const status = $('useImageStatus');
+    const generate = $('generateUseImage');
+    const connected = project.wires.length > 0;
+    const generating = useImageRequest === project;
+    $('usePreview').hidden = !result?.url;
+    generate.hidden = !connected || !useImagesAvailable || generating || Boolean(result?.url);
+    generate.disabled = Boolean(useImageRequest);
+    generate.textContent = result?.error ? 'Try again' : 'Imagine this circuit';
+    if (result?.url) {
+      image.alt = mission === workbench ? 'Concept of a finished device built from this circuit' : 'Concept of ' + project.name;
+      if (image.getAttribute('src') !== result.url) image.src = result.url;
+      status.textContent = '';
+    } else if (!connected) {
+      status.textContent = 'Connect parts to imagine what the whole circuit could become.';
+    } else if (!useImagesAvailable) {
+      status.textContent = 'Open this circuit in the local Canvas server to generate an image.';
+    } else if (generating) {
+      status.textContent = 'Imagining the finished device…';
+    } else if (useImageRequest) {
+      status.textContent = 'Waiting for another circuit image…';
+    } else {
+      status.textContent = result?.error || '';
+    }
+    if (!result?.url) image.removeAttribute('src');
+    status.hidden = !status.textContent;
+  }
+
+  async function requestUseImage() {
+    const circuit = project;
+    if (!circuit?.wires.length || useImageRequest || !useImagesAvailable) return;
+    useImages.delete(circuit);
+    useImageRequest = circuit;
+    renderUseImage();
+    try {
+      const { imageUrl } = await getJSON('/api/codex/pinout-image', {
+        ...timeout(250000), method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ project: { ...circuit, nodes: circuit.nodes.map(({ firmware, ...node }) => node) } })
+      });
+      if (!/^\/api\/codex\/pinout-image\/[a-f0-9]{64}\.png$/.test(imageUrl)) throw Error('The image is unavailable.');
+      useImages.set(circuit, { url: imageUrl });
+    } catch (error) {
+      useImages.set(circuit, { error: error.message });
+    } finally {
+      useImageRequest = null;
+      renderUseImage();
+    }
+  }
+
   function updateView() {
     renderScene();
     renderDetails();
-    const examples = $('useExamples');
-    const entries = mission === workbench ? [...routeExamples.values(), proposal?.example] : [buildExamples[mission] || missions.get(mission)?.description];
-    const uses = [...new Set(entries.filter(Boolean))];
-    if (uses.length > 1) {
-      const list = element('ul');
-      list.append(...uses.map(use => element('li', use)));
-      examples.replaceChildren(list);
-    } else {
-      examples.replaceChildren(element('p', uses[0] || 'Connect a component to see a real-world use.'));
-    }
+    renderUseImage();
     renderHotbar();
     updateStatus();
   }
@@ -832,14 +867,13 @@
       });
       if (base !== project) return;
       const result = applyPlan(project, id, plan, registry, model);
-      const example = plan.example?.trim() || buildExamples[project.nodes.find(node => node.id === id)?.type];
       if (result.additions.length) {
-        proposal = { result, approved: 0, summary: shortReason(plan.summary), example, target: id };
+        proposal = { result, approved: 0, summary: shortReason(plan.summary), target: id };
         message = '';
       } else if (result.addedWires.length) {
-        applyResult(result, shortReason(plan.summary), id, example);
+        applyResult(result, shortReason(plan.summary), id);
       } else {
-        const reason = shortReason(plan.summary);
+        const reason = plan.summary.trim();
         if (typeof plan.missingPart === 'string' && plan.missingPart.trim()) {
           missing = { name: plan.missingPart.trim().slice(0, 120), reason, target: id };
           message = '';
@@ -855,13 +889,12 @@
     }
   }
 
-  function applyResult(result, summary, id, example) {
+  function applyResult(result, summary, id) {
     // Apply every validated wire in one step while preserving earlier wire IDs and colors.
     const oldWires = project.wires;
     result.project.wires = [...oldWires, ...result.addedWires];
     project = result.project;
     for (const wire of result.addedWires) revealed.add(wire);
-    if (example) routeExamples.set(id, example);
     if (missing?.target === id) missing = null;
     selection = id;
     selectedPin = undefined;
@@ -872,7 +905,7 @@
     if (!proposal) return;
     proposal.approved++;
     if (proposal.approved === proposal.result.additions.length) {
-      applyResult(proposal.result, proposal.summary, proposal.target, proposal.example);
+      applyResult(proposal.result, proposal.summary, proposal.target);
       proposal = null;
     }
     updateView();
@@ -881,7 +914,6 @@
   function chooseMission(id) {
     clearTimeout(searchLogTimer);
     positions.clear();
-    routeExamples.clear();
     drag = null;
     clickAfterDrag = null;
     pan = null;
@@ -1024,18 +1056,23 @@
       if (!status.available) throw Error(status.error || 'Codex is unavailable.');
       if (!status.pinout) throw Error('Restart the local Canvas server to load the pinout bridge.');
       bridgeReady = true;
+      useImagesAvailable = Boolean(status.pinoutImages);
       scraperAvailable = Boolean(status.partScraper);
       missingHistoryAvailable = Boolean(status.missingParts);
       $('providerStatus').textContent = 'Connected · ' + status.version;
     } catch (error) {
       bridgeReady = false;
+      useImagesAvailable = false;
       scraperAvailable = false;
       missingHistoryAvailable = false;
       $('providerStatus').textContent = error.message;
     } finally {
       $('aiSettings').classList.toggle('ready', bridgeReady);
       $('connect').disabled = false;
-      if (project) updateStatus();
+      if (project) {
+        updateStatus();
+        renderUseImage();
+      }
     }
   }
 
@@ -1066,6 +1103,14 @@
   }
 
   $('mission').addEventListener('change', event => chooseMission(event.target.value));
+  $('buildUses').addEventListener('toggle', renderUseImage);
+  $('useImage').addEventListener('error', event => {
+    const url = event.currentTarget.getAttribute('src');
+    if (useImages.get(project)?.url !== url) return;
+    useImages.set(project, { error: 'The image could not be opened.' });
+    renderUseImage();
+  });
+  $('generateUseImage').addEventListener('click', () => void requestUseImage());
   $('reset').addEventListener('click', () => chooseMission(mission));
   $('partSearch').addEventListener('input', () => {
     if (lookup && !lookup.target && lookup.name.toLowerCase() !== $('partSearch').value.trim().toLowerCase()) lookup = null;

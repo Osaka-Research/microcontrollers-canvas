@@ -97,3 +97,21 @@ test('bundled game circuits are valid Canvas projects', () => {
   assert.equal(templates.length, 3);
   for (const template of templates) assert.equal(model.valid(template.project), true, template.id);
 });
+
+test('circuit images use every wired branch and omit unwired parts', async () => {
+  const { pinoutImageScene } = await import('../scripts/pinout-use-image.mjs');
+  const base = workbench('led', 'led', 'servo');
+  assert.equal(pinoutImageScene(base, registry, model), null);
+
+  const first = applyPlan(base, 'target0', ledPlan(), registry, model);
+  const second = applyPlan(first.project, 'target1', ledPlan('target1', 'D2'), registry, model);
+  const scene = pinoutImageScene(second.project, registry, model);
+  assert.deepEqual(scene.parts.map(part => part.type), ['esp8266', 'led', 'led', 'resistor', 'resistor']);
+  assert.equal(scene.connections.length, 6);
+  assert.deepEqual(scene.connections.filter(([source]) => source[2] === 'output').map(([source]) => source[1]), ['D1', 'D2']);
+
+  const rearranged = structuredClone(second.project);
+  rearranged.nodes[0].x += 50;
+  rearranged.wires.reverse();
+  assert.deepEqual(pinoutImageScene(rearranged, registry, model), scene);
+});

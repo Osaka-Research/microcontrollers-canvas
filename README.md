@@ -12,6 +12,8 @@ Run `npm run worker:missing-parts -- --watch` to have Codex look up recorded req
 
 The circuit menu also includes Canvas template challenges. They use prepared routes and work on static hosting. The game shows connections; it does not simulate current, voltage, or timing.
 
+Open **Real-world uses** in the local game and select **Imagine this circuit** to see one possible finished device. Codex uses the whole connected circuit, including the controller and supporting parts. The game saves finished images locally and reuses them for the same circuit.
+
 
 ## Engineering drafting mode
 

@@ -10,6 +10,7 @@ import { chatgpt } from './chatgpt-local.mjs';
 import { gemini } from './gemini-local.mjs';
 import { supplierProduct, missingPartName, createPartScraper } from './pinout-part-worker.mjs';
 import { createPinoutPlanCache, planCacheKeys } from './pinout-plan-cache.mjs';
+import { createPinoutUseImages, pinoutImageScene } from './pinout-use-image.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const dist = path.join(root, 'dist');
@@ -28,11 +29,13 @@ const { checkLocalRequest } = require('../api/lib/local-guard.js');
 const pinoutRegistry = require('../dist/component-registry.js');
 const pinoutModel = require('../dist/model.js');
 const { applyPlan: applyPinoutPlan } = require('../dist/game/pinout-plan.js');
+const { definitions: pinoutStarterDefinitions } = require('../dist/game/pinout-data.json');
 const { DatabaseSync } = require('node:sqlite');
 const port = Number(process.env.PORT || 4173);
 const host = process.env.HOST || '127.0.0.1';
 let codexBusy = false;
 const pinoutCache = createPinoutPlanCache(process.env.LOCAL_COMPONENT_DB);
+const pinoutImages = createPinoutUseImages(root, path.join(root, '.research', 'pinout-use-images'));
 let readDb = null;
 function getReadDb() {
   if (!readDb) readDb = new DatabaseSync(process.env.LOCAL_COMPONENT_DB, { readOnly: true });
@@ -251,7 +254,51 @@ const server = http.createServer(async (req, res) => {
   if (url.pathname === '/api/projects') return api(projectsHandler, req, res, url.pathname);
   if (url.pathname === '/api/codex/status' && req.method === 'GET') {
     const version = await codexVersion();
-    return send(res, version ? 200 : 503, version ? { available: true, version, pinout: true, partScraper: true, missingParts: true } : { available: false, error: 'Codex CLI was not found. Install and sign in to Codex in Termux.' });
+    return send(res, version ? 200 : 503, version ? { available: true, version, pinout: true, pinoutImages: true, partScraper: true, missingParts: true } : { available: false, error: 'Codex CLI was not found. Install and sign in to Codex in Termux.' });
+  }
+  if (url.pathname === '/api/codex/pinout-image' && req.method === 'POST') {
+    let body;
+    try { body = await requestBody(req); }
+    catch (error) { return send(res, 400, { error: error.message }); }
+    const project = body?.project;
+    if (!Array.isArray(project?.wires) || !project.wires.length) {
+      return send(res, 400, { error: 'Connect parts before imagining the whole circuit.' });
+    }
+    try {
+      const catalog = await publishedCatalog().catch(() => []);
+      const definitions = new Map(pinoutStarterDefinitions.map(definition => [definition.id, definition]));
+      for (const definition of catalog) {
+        definitions.set(definition.id, { ...definitions.get(definition.id), ...definition });
+      }
+      const previous = pinoutRegistry.all();
+      let scene;
+      try {
+        pinoutRegistry.replace([...definitions.values()]);
+        scene = pinoutImageScene(project, pinoutRegistry, pinoutModel);
+      } finally { pinoutRegistry.replace(previous); }
+      if (!scene) return send(res, 400, { error: 'This circuit no longer matches the Canvas catalog.' });
+      const imageUrl = await pinoutImages.request(scene);
+      if (!imageUrl) return send(res, 429, { error: 'Codex is generating another image. Try again in a moment.' });
+      return send(res, 200, { imageUrl });
+    } catch (error) {
+      console.error('[pinout-image]', error.message);
+      return send(res, 502, { error: 'Codex could not generate an image. Check that Codex is signed in, then try again.' });
+    }
+  }
+  const pinoutImageId = /^\/api\/codex\/pinout-image\/([a-f0-9]{64})\.png$/.exec(url.pathname)?.[1];
+  if (pinoutImageId && (req.method === 'GET' || req.method === 'HEAD')) {
+    try {
+      const image = await pinoutImages.get(pinoutImageId);
+      if (!image) return send(res, 404, { error: 'This image is unavailable.' });
+      res.writeHead(200, {
+        'Content-Type': 'image/png', 'Content-Length': image.length,
+        'Cache-Control': 'private, max-age=86400', ...securityHeaders()
+      });
+      return res.end(req.method === 'HEAD' ? undefined : image);
+    } catch (error) {
+      console.error('[pinout-image]', error.message);
+      return send(res, 503, { error: 'This image could not be opened.' });
+    }
   }
   if (url.pathname === '/api/codex/chat' && req.method === 'POST') {
     let body;
@@ -366,8 +413,8 @@ const server = http.createServer(async (req, res) => {
         'Canvas accepts output to input or drive-input, power to power-input or drive-input, and ground to ground or ground-input. Passive terminals match their own class: passive-signal, passive-power, or passive-ground. To hold a digital input high or low, use a GPIO output at that level when electrically appropriate, and put its required level in the summary. A catalog bidirectional pin defaults to input until a direction is assigned. Use the preferredPart when it fits the route.',
         'Use one correctly rated power source per rail. Respect the supply voltage, current, and connector in the catalog. For a barrel-plug supply and a load with bare terminals, use a matching barrel-jack adapter if available. Never put regulated adapters in series. A pin marked optional can be left open as documented.',
         'When a direct route cannot work, use the minimum necessary supporting part(s) and say why in summary. List each new part with a unique ID from support1 through support6 and its catalog type ID. Include pack for parts with variants. Change an existing GPIO direction only if the pin is unused. The game will offer the required parts before drawing any new wires.',
-        'When no safe route is possible, use empty arrays. Keep summary to one short sentence. In example, describe one concrete real-world use of the planned circuit in a sentence of at most 200 characters. Base it on the actual parts and describe what suitable firmware could do when needed. Use an empty example if no route is available. If the only obstacle is a missing electronic component, set missingPart to a short searchable manufacturer model or type with its required rating. Otherwise set missingPart to an empty string. Respond only with a JSON object of this shape:',
-        '{"summary":"Plain language explanation","example":"One practical use of the connected circuit","missingPart":"","parts":[{"id":"support1","type":"catalog-type","pack":"variant-id if required"}],"directions":[{"node":"controller","pin":"D1","kind":"input"}],"wires":[{"from":{"node":"controller","pin":"D1"},"to":{"node":"support1","pin":"a"}}]}',
+        'When no safe route is possible, use empty arrays. In summary, state the specific obstacle and give a concrete next step when supported by the catalog. Keep successful summaries to one short sentence. If the only obstacle is a missing electronic component, set missingPart to a short searchable manufacturer model or type with its required rating. Otherwise set missingPart to an empty string. Respond only with a JSON object of this shape:',
+        '{"summary":"Plain language explanation","missingPart":"","parts":[{"id":"support1","type":"catalog-type","pack":"variant-id if required"}],"directions":[{"node":"controller","pin":"D1","kind":"input"}],"wires":[{"from":{"node":"controller","pin":"D1"},"to":{"node":"support1","pin":"a"}}]}',
         JSON.stringify(context)
       ].join('\n\n');
       const keys = planCacheKeys(context, typeof preferredPart === 'string' ? preferredPart : '');

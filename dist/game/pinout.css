@@ -37,9 +37,13 @@ a { color: var(--green); }
 .hud-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 4px 12px; }
 .hud-actions summary { cursor: pointer; white-space: nowrap; }
 #detail, #useExamples { position: absolute; right: 10px; top: 100%; width: min(380px, calc(100% - 20px)); max-height: min(55dvh, 450px); overflow: auto; padding: 13px; background: var(--panel); box-shadow: 0 5px #0e150f; border: 1px solid var(--edge); }
-#detail p, #detail li, #useExamples p, #useExamples li { margin-block: 7px; line-height: 1.4; overflow-wrap: anywhere; }
-#detail ul, #useExamples ul { margin: .6rem 0; padding-left: 1.5rem; }
+#detail p, #detail li, #useExamples p { margin-block: 7px; line-height: 1.4; overflow-wrap: anywhere; }
+#detail ul { margin: .6rem 0; padding-left: 1.5rem; }
 #detail a { display: inline-block; margin-right: 9px; }
+#useExamples figure { margin: 0; }
+#useExamples img { display: block; width: 100%; height: auto; background: var(--inset); }
+#useExamples figcaption { margin-top: 6px; font-size: .75rem; }
+#generateUseImage { padding: 6px 10px; }
 #viewport {
   overflow: auto; background-color: #1b3023;
   overscroll-behavior: contain; touch-action: pan-x pan-y; cursor: grab;

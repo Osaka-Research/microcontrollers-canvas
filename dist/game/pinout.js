@@ -26,6 +26,7 @@
   let selectedPin;
   let bridgeReady = false;
   let useImagesAvailable = false;
+  let useImageUnavailableReason = '';
   let scraperAvailable = false;
   let missingHistoryAvailable = false;
   let searchLogTimer = 0;
@@ -484,7 +485,7 @@
     } else if (!connected) {
       status.textContent = 'Connect parts to imagine what the whole circuit could become.';
     } else if (!useImagesAvailable) {
-      status.textContent = 'Open this circuit in the local Canvas server to generate an image.';
+      status.textContent = useImageUnavailableReason || 'Open this circuit in the local Canvas server to generate an image.';
     } else if (generating) {
       status.textContent = 'Imagining the finished device…';
     } else if (useImageRequest) {
@@ -507,7 +508,7 @@
         ...timeout(250000), method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ project: { ...circuit, nodes: circuit.nodes.map(({ firmware, ...node }) => node) } })
       });
-      if (!/^\/api\/codex\/pinout-image\/[a-f0-9]{64}\.png$/.test(imageUrl)) throw Error('The image is unavailable.');
+      if (!/^\/api\/codex\/pinout-image\/[a-f0-9]{64}\.(png|jpg)$/.test(imageUrl)) throw Error('The image is unavailable.');
       useImages.set(circuit, { url: imageUrl });
     } catch (error) {
       useImages.set(circuit, { error: error.message });
@@ -1057,12 +1058,14 @@
       if (!status.pinout) throw Error('Restart the local Canvas server to load the pinout bridge.');
       bridgeReady = true;
       useImagesAvailable = Boolean(status.pinoutImages);
+      useImageUnavailableReason = status.pinoutImageError || '';
       scraperAvailable = Boolean(status.partScraper);
       missingHistoryAvailable = Boolean(status.missingParts);
       $('providerStatus').textContent = 'Connected · ' + status.version;
     } catch (error) {
       bridgeReady = false;
       useImagesAvailable = false;
+      useImageUnavailableReason = '';
       scraperAvailable = false;
       missingHistoryAvailable = false;
       $('providerStatus').textContent = error.message;

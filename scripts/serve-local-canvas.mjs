@@ -207,7 +207,9 @@ function runCodex(prompt, { pinout = false } = {}) {
       if (process.env.MCC_PINOUT_CODEX_MODEL) args.push('--model', process.env.MCC_PINOUT_CODEX_MODEL);
     }
     args.push('-');
-    const child = spawn(process.env.CODEX_BIN || 'codex', args, { cwd: root, stdio: ['pipe', 'pipe', 'pipe'], env: process.env });
+    const env = { ...process.env };
+    delete env.GEMINI_API_KEY;
+    const child = spawn(process.env.CODEX_BIN || 'codex', args, { cwd: root, stdio: ['pipe', 'pipe', 'pipe'], env });
     let stdout = '', stderr = '';
     const timer = setTimeout(() => { child.kill('SIGTERM'); reject(new Error('Codex took too long. Try a shorter request.')); }, 180000);
     child.stdout.on('data', chunk => { stdout += chunk.toString(); if (stdout.length > 2_000_000) child.kill('SIGTERM'); });
@@ -254,9 +256,15 @@ const server = http.createServer(async (req, res) => {
   if (url.pathname === '/api/projects') return api(projectsHandler, req, res, url.pathname);
   if (url.pathname === '/api/codex/status' && req.method === 'GET') {
     const version = await codexVersion();
-    return send(res, version ? 200 : 503, version ? { available: true, version, pinout: true, pinoutImages: true, partScraper: true, missingParts: true } : { available: false, error: 'Codex CLI was not found. Install and sign in to Codex in Termux.' });
+    return send(res, version ? 200 : 503, version ? {
+      available: true, version, pinout: true, partScraper: true, missingParts: true,
+      pinoutImages: !pinoutImages.configurationError,
+      pinoutImageProvider: pinoutImages.provider,
+      pinoutImageError: pinoutImages.configurationError || undefined
+    } : { available: false, error: 'Codex CLI was not found. Install and sign in to Codex in Termux.' });
   }
   if (url.pathname === '/api/codex/pinout-image' && req.method === 'POST') {
+    if (pinoutImages.configurationError) return send(res, 503, { error: pinoutImages.configurationError });
     let body;
     try { body = await requestBody(req); }
     catch (error) { return send(res, 400, { error: error.message }); }
@@ -278,20 +286,25 @@ const server = http.createServer(async (req, res) => {
       } finally { pinoutRegistry.replace(previous); }
       if (!scene) return send(res, 400, { error: 'This circuit no longer matches the Canvas catalog.' });
       const imageUrl = await pinoutImages.request(scene);
-      if (!imageUrl) return send(res, 429, { error: 'Codex is generating another image. Try again in a moment.' });
+      if (!imageUrl) return send(res, 429, { error: 'Another circuit image is generating. Try again in a moment.' });
       return send(res, 200, { imageUrl });
     } catch (error) {
       console.error('[pinout-image]', error.message);
-      return send(res, 502, { error: 'Codex could not generate an image. Check that Codex is signed in, then try again.' });
+      if (error.code === 'NANO_BANANA_QUOTA') return send(res, 429, { error: error.message });
+      const errorMessage = pinoutImages.provider === 'nano-banana'
+        ? 'Nano Banana could not generate an image. Check the Gemini API key and quota, then try again.'
+        : 'Codex could not generate an image. Check that Codex is signed in, then try again.';
+      return send(res, 502, { error: errorMessage });
     }
   }
-  const pinoutImageId = /^\/api\/codex\/pinout-image\/([a-f0-9]{64})\.png$/.exec(url.pathname)?.[1];
-  if (pinoutImageId && (req.method === 'GET' || req.method === 'HEAD')) {
+  const pinoutImageFile = /^\/api\/codex\/pinout-image\/([a-f0-9]{64})\.(png|jpg)$/.exec(url.pathname);
+  if (pinoutImageFile && (req.method === 'GET' || req.method === 'HEAD')) {
+    const [, id, extension] = pinoutImageFile;
     try {
-      const image = await pinoutImages.get(pinoutImageId);
+      const image = await pinoutImages.get(id, extension);
       if (!image) return send(res, 404, { error: 'This image is unavailable.' });
       res.writeHead(200, {
-        'Content-Type': 'image/png', 'Content-Length': image.length,
+        'Content-Type': mime['.' + extension], 'Content-Length': image.length,
         'Cache-Control': 'private, max-age=86400', ...securityHeaders()
       });
       return res.end(req.method === 'HEAD' ? undefined : image);

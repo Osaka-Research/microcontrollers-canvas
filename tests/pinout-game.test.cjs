@@ -1,5 +1,8 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
+const { mkdtemp, rm } = require('node:fs/promises');
+const { tmpdir } = require('node:os');
+const path = require('node:path');
 const registry = require('../dist/component-registry.js');
 const model = require('../dist/model.js');
 const { makeNode, applyPlan } = require('../dist/game/pinout-plan.js');
@@ -114,4 +117,31 @@ test('circuit images use every wired branch and omit unwired parts', async () =>
   rearranged.nodes[0].x += 50;
   rearranged.wires.reverse();
   assert.deepEqual(pinoutImageScene(rearranged, registry, model), scene);
+});
+
+test('Nano Banana requests JPEG and caches the returned circuit image', async t => {
+  const { createPinoutUseImages } = await import('../scripts/pinout-use-image.mjs');
+  const cache = await mkdtemp(path.join(tmpdir(), 'mcc-pinout-image-'));
+  t.after(() => rm(cache, { recursive: true, force: true }));
+  const images = createPinoutUseImages(process.cwd(), cache, { provider: 'nano-banana', geminiApiKey: 'fixture-key' });
+  const scene = { title: 'Rover', parts: [{ name: 'Motor' }], connections: [] };
+  const jpeg = Buffer.from('ffd8ffe000ffd9', 'hex');
+  const fetchMock = t.mock.method(globalThis, 'fetch', async (url, request) => {
+    assert.equal(url, 'https://generativelanguage.googleapis.com/v1beta/interactions');
+    assert.equal(request.headers['x-goog-api-key'], 'fixture-key');
+    const body = JSON.parse(request.body);
+    assert.equal(body.model, 'gemini-nano-banana-2.1');
+    assert.equal(body.response_format.mime_type, 'image/jpeg');
+    assert.match(body.input, /Rover/);
+    return Response.json({ steps: [{ type: 'model_output', content: [{ type: 'image', data: jpeg.toString('base64') }] }] });
+  });
+  const url = await images.request(scene);
+  const [, id] = /\/([a-f0-9]{64})\.jpg$/.exec(url);
+  assert.deepEqual(await images.get(id, 'jpg'), jpeg);
+  assert.equal(await images.request(scene), url);
+  assert.equal(fetchMock.mock.callCount(), 1);
+
+  fetchMock.mock.mockImplementation(async () =>
+    Response.json({ error: { message: 'Rate limit exceeded (limit: 0 input tokens per minute on Free Tier).' } }, { status: 429 }));
+  await assert.rejects(images.request({ ...scene, title: 'Different rover' }), { code: 'NANO_BANANA_QUOTA' });
 });

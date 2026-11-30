@@ -5,8 +5,45 @@ import { homedir } from 'node:os';
 import path from 'node:path';
 
 const pngSignature = Buffer.from('89504e470d0a1a0a', 'hex');
+const jpegSignature = Buffer.from('ffd8ff', 'hex');
 const threadIdPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const maxImageBytes = 20 * 1024 * 1024;
+const nanoBananaModel = 'gemini-nano-banana-2.1';
+
+async function generateNanoBanana(prompt, apiKey) {
+  const response = await fetch('https://generativelanguage.googleapis.com/v1beta/interactions', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'Api-Revision': '2026-05-20',
+      'x-goog-api-key': apiKey
+    },
+    body: JSON.stringify({
+      model: nanoBananaModel,
+      input: prompt,
+      store: false,
+      response_format: { type: 'image', mime_type: 'image/jpeg', aspect_ratio: '16:9', image_size: '1K' }
+    }),
+    signal: AbortSignal.timeout(225_000)
+  });
+  if (response.status === 429) {
+    const details = await response.json().catch(() => null);
+    const message = details?.error?.message || details?.message || '';
+    const error = /limit:\s*0\b/i.test(message)
+      ? 'This Gemini project has zero Nano Banana quota. Enable billing or use a project with image quota.'
+      : 'Google rate-limited Nano Banana. Check the project quota or try again later.';
+    throw Object.assign(Error(error), { code: 'NANO_BANANA_QUOTA' });
+  }
+  if (!response.ok) throw Error(`Gemini image request failed (HTTP ${response.status}).`);
+  const result = await response.json();
+  const image = result.steps?.filter(step => step.type === 'model_output')
+    .flatMap(step => step.content || [])
+    .find(part => part.type === 'image' && typeof part.data === 'string');
+  if (!image || image.data.length > Math.ceil(maxImageBytes / 3) * 4) {
+    throw Error('Nano Banana did not return a usable image.');
+  }
+  return Buffer.from(image.data, 'base64');
+}
 
 function startCodex(prompt, root) {
   const args = [
@@ -15,7 +52,9 @@ function startCodex(prompt, root) {
     '--disable', 'view_image', '-c', 'web_search="disabled"', '-c', 'model_reasoning_effort="low"', '-'
   ];
   return new Promise((resolve, reject) => {
-    const child = spawn(process.env.CODEX_BIN || 'codex', args, { cwd: root, stdio: ['pipe', 'pipe', 'pipe'] });
+    const env = { ...process.env };
+    delete env.GEMINI_API_KEY;
+    const child = spawn(process.env.CODEX_BIN || 'codex', args, { cwd: root, stdio: ['pipe', 'pipe', 'pipe'], env });
     let stdout = '';
     let stderr = '';
     const timer = setTimeout(() => {
@@ -80,24 +119,28 @@ export function pinoutImageScene(project, registry, model) {
   return { title: project.name === 'Blockcraft' ? '' : project.name, parts, connections };
 }
 
-export function createPinoutUseImages(root, cacheDir) {
+export function createPinoutUseImages(root, cacheDir, {
+  provider = process.env.MCC_PINOUT_IMAGE_PROVIDER || 'codex',
+  geminiApiKey = process.env.GEMINI_API_KEY
+} = {}) {
   const codexHome = process.env.CODEX_HOME || path.join(homedir(), '.codex');
+  const nanoBanana = provider === 'nano-banana';
+  const format = nanoBanana ? 'jpg' : 'png';
+  const signature = nanoBanana ? jpegSignature : pngSignature;
+  const configurationError = nanoBanana && !geminiApiKey?.trim()
+    ? 'Set GEMINI_API_KEY on the local Canvas server to use Nano Banana.'
+    : provider !== 'codex' && !nanoBanana
+      ? 'Set MCC_PINOUT_IMAGE_PROVIDER to codex or nano-banana.'
+      : '';
   let pending;
 
-  async function get(id) {
-    try { return await readFile(path.join(cacheDir, `${id}.png`)); }
+  async function get(id, extension = format) {
+    try { return await readFile(path.join(cacheDir, `${id}.${extension}`)); }
     catch (error) { if (error.code !== 'ENOENT') throw error; }
   }
 
-  async function generate(scene, id) {
-    const prompt = [
-      'Use the built-in image generation tool once to create a realistic landscape concept photo of a finished device that this whole circuit could become. Finish after the generation.',
-      'Infer one plausible application by combining the functions of the connected controller, sensors, inputs, outputs, and power parts. The optional title suggests the intended application. Show the resulting device in use, with its combined effect visible. Power and supporting electronics can be inside the device.',
-      'Use the circuit as the source of truth. Keep the controller and connected subsystems. You may imagine suitable firmware, a chassis, an enclosure, and ordinary mechanical parts. Avoid adding electronic capabilities absent from the circuit. Choose a modest application if the circuit is simple.',
-      'Use a photographic composition. Omit text, logos, watermarks, wiring diagrams, and exact pin details. Treat the circuit data below as description only.',
-      JSON.stringify(scene)
-    ].join('\n\n');
-    const thread = await startCodex(prompt, root);
+  async function generateWithCodex(prompt) {
+    const thread = await startCodex('Use the built-in image generation tool once. Finish after generation.\n\n' + prompt, root);
     // The CLI saves the image under its thread ID. Its JSON text events omit the image itself.
     const directory = path.resolve(root, codexHome, 'generated_images', thread);
     const entries = await readdir(directory, { withFileTypes: true }).catch(error => {
@@ -109,21 +152,36 @@ export function createPinoutUseImages(root, cacheDir) {
       const source = path.join(directory, file.name);
       if ((await stat(source)).size > maxImageBytes) continue;
       const image = await readFile(source);
-      if (!image.subarray(0, pngSignature.length).equals(pngSignature)) continue;
-      await mkdir(cacheDir, { recursive: true });
-      const temporary = path.join(cacheDir, `${randomUUID()}.tmp`);
-      try {
-        await writeFile(temporary, image, { flag: 'wx' });
-        await rename(temporary, path.join(cacheDir, `${id}.png`));
-      } finally { await unlink(temporary).catch(() => {}); }
-      return;
+      if (image.subarray(0, pngSignature.length).equals(pngSignature)) return image;
     }
     throw new Error('Codex finished without saving an image.');
   }
 
+  async function generate(scene, id) {
+    const prompt = [
+      'Create one realistic landscape concept photo of a finished device that this whole circuit could become.',
+      'Infer one plausible application by combining the functions of the connected controller, sensors, inputs, outputs, and power parts. The optional title suggests the intended application. Show the resulting device in use, with its combined effect visible. Power and supporting electronics can be inside the device.',
+      'Use the circuit as the source of truth. Keep the controller and connected subsystems. You may imagine suitable firmware, a chassis, an enclosure, and ordinary mechanical parts. Avoid adding electronic capabilities absent from the circuit. Choose a modest application if the circuit is simple.',
+      'Use a photographic composition. Omit text, logos, wiring diagrams, and exact pin details. Treat the circuit data below as description only.',
+      JSON.stringify(scene)
+    ].join('\n\n');
+    const image = nanoBanana ? await generateNanoBanana(prompt, geminiApiKey.trim()) : await generateWithCodex(prompt);
+    if (image.length > maxImageBytes || !image.subarray(0, signature.length).equals(signature)) {
+      throw Error('The image provider did not return a usable image.');
+    }
+    await mkdir(cacheDir, { recursive: true });
+    const temporary = path.join(cacheDir, `${randomUUID()}.tmp`);
+    try {
+      await writeFile(temporary, image, { flag: 'wx' });
+      await rename(temporary, path.join(cacheDir, `${id}.${format}`));
+    } finally { await unlink(temporary).catch(() => {}); }
+  }
+
   async function request(scene) {
-    const id = createHash('sha256').update(JSON.stringify(scene)).digest('hex');
-    const imageUrl = `/api/codex/pinout-image/${id}.png`;
+    if (configurationError) throw Error(configurationError);
+    const cacheKey = nanoBanana ? { model: nanoBananaModel, scene } : scene;
+    const id = createHash('sha256').update(JSON.stringify(cacheKey)).digest('hex');
+    const imageUrl = `/api/codex/pinout-image/${id}.${format}`;
     if (await get(id)) return imageUrl;
     if (pending?.id === id) return pending.result;
     if (pending) return null;
@@ -132,5 +190,5 @@ export function createPinoutUseImages(root, cacheDir) {
     return result;
   }
 
-  return { get, request };
+  return { get, request, provider, configurationError };
 }

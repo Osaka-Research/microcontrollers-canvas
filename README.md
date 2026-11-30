@@ -12,7 +12,9 @@ Run `npm run worker:missing-parts -- --watch` to have Codex look up recorded req
 
 The circuit menu also includes Canvas template challenges. They use prepared routes and work on static hosting. The game shows connections; it does not simulate current, voltage, or timing.
 
-Open **Real-world uses** in the local game and select **Imagine this circuit** to see one possible finished device. Codex uses the whole connected circuit, including the controller and supporting parts. The game saves finished images locally and reuses them for the same circuit.
+Open **Real-world uses** in the local game and select **Imagine this circuit** to see one possible finished device. The preview uses the whole connected circuit, including the controller and supporting parts. The game saves finished images locally and reuses them for the same circuit and model.
+
+The default image provider is Codex. To use Google's Nano Banana 2.1, export `GEMINI_API_KEY` in the server's shell and start Canvas with `MCC_PINOUT_IMAGE_PROVIDER=nano-banana npm start`. The key stays on the server. Google bills API image generation separately.
 
 
 ## Engineering drafting mode

@@ -600,8 +600,9 @@ dialog::backdrop { background: #070c09ba; }
   .controls {
     flex: 1 0 100%;
     display: grid;
-    grid-template-columns: repeat(6, minmax(0, 1fr));
-    gap: 5px;
+    grid-auto-flow: column;
+    grid-auto-columns: minmax(0, 1fr);
+    gap: 4px;
   }
   .controls .popover {
     display: flex;
@@ -609,13 +610,21 @@ dialog::backdrop { background: #070c09ba; }
   }
   .controls button, .controls .popover summary {
     width: 100%;
-    height: 36px;
+    height: 34px;
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    padding-inline: 4px;
-    font-size: .78rem;
+    padding-inline: 2px;
+    font-size: .72rem;
     white-space: nowrap;
+    overflow: hidden;
+  }
+  .eda-badge {
+    min-width: 14px;
+    height: 14px;
+    padding: 0 3px;
+    margin-left: 2px;
+    font-size: .58rem;
   }
   .popover-panel {
     left: 8px;

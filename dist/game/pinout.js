@@ -176,6 +176,7 @@
     img.alt = '';
     img.draggable = false;
     img.decoding = 'async';
+    img.referrerPolicy = 'no-referrer';
     if (lazy) img.loading = 'lazy';
     img.addEventListener('load', () => art.classList.add('photo-ready'), { once: true });
     img.addEventListener('error', () => {
@@ -3943,7 +3944,7 @@
       loadDemos();
       void checkBridge();
     }
-    const startId = aiReady() ? workbench : missions.keys().next().value || workbench;
+    const startId = workbench;
     chooseMission(startId, { snapshot: startId === workbench ? initialAutosave : null });
   }
 

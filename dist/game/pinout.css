@@ -312,51 +312,204 @@ a { color: var(--green); }
 .pin.signal, .signal { --wire: var(--signal); } .pin.power, .power { --wire: var(--power); } .pin.ground, .ground { --wire: var(--ground); }
 #detail li::marker { color: var(--wire, var(--muted)); }
 
-/* Compact bottom dock so the canvas gets maximum breathing room */
+/* Simple bottom bar: IC/header pin-formed omni-bar above clean component blocks */
 .dock {
-  z-index: 2; min-width: 0; border-top: 1px solid #354b35; background: #19241b;
-  padding: 5px clamp(10px, 2vw, 22px) max(5px, env(safe-area-inset-bottom));
+  z-index: 2; min-width: 0; border-top: 1px solid #2b3c2e; background: #151e17;
+  padding: 9px clamp(10px, 2vw, 22px) max(6px, env(safe-area-inset-bottom));
+  display: grid; gap: 7px;
 }
-.dock-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 4px; color: var(--muted); font-size: .74rem; }
-.dock-tools { display: flex; align-items: center; gap: 5px; }
-#supplierSearch { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; padding-block: 4px; font-size: .78rem; }
+.omni-bar {
+  display: flex; align-items: center; justify-content: center;
+  width: min(680px, 100%); margin-inline: auto;
+  padding-block: 4px;
+  --pin-metal: #87987e;
+  --pin-gold: #c9b574;
+  --pin-glow: transparent;
+}
+/* Side header pin legs + square solder pads forming the left/right edges */
+.omni-pins {
+  flex: 0 0 auto; display: grid; gap: 5px; padding-block: 3px;
+}
+.omni-pins i {
+  position: relative; display: block; width: 14px; height: 3px;
+  background: linear-gradient(180deg, #b8c6ae 0%, var(--pin-metal) 55%, #56634f 100%);
+  border-radius: 1px;
+  transition: background .18s ease, box-shadow .18s ease, width .18s ease;
+}
+.omni-pins.left i { border-radius: 2px 0 0 2px; }
+.omni-pins.right i { border-radius: 0 2px 2px 0; }
+.omni-pins i::before {
+  content: ''; position: absolute; top: 50%; width: 5px; height: 5px;
+  transform: translateY(-50%); border-radius: 1px;
+  background: #9eb094; box-shadow: inset 0 -1px #0006;
+  transition: background .18s ease, box-shadow .18s ease;
+}
+.omni-pins.left i::before { left: -2px; }
+.omni-pins.right i::before { right: -2px; }
+
+/* Main PCB/IC housing framed top & bottom by DIP header pin combs */
+.omni-core {
+  position: relative; flex: 1 1 auto; min-width: 0;
+  display: flex; align-items: center; gap: 7px;
+  padding: 4px 6px 4px 10px;
+  background: linear-gradient(180deg, #1b291f 0%, #111a13 100%);
+  border: 1.5px solid #445e43; border-radius: 5px;
+  box-shadow: inset 0 1px 0 #ffffff10, inset 0 0 0 1px #0a110c, 0 4px 14px #060b0788;
+  transition: border-color .18s ease, box-shadow .18s ease;
+}
+/* IC pin-1 orientation semicircle notch on the left silkscreen edge */
+.omni-core::marker { content: none; }
+/* Top & bottom metallic header-pin combs forming the input frame */
+.omni-core::before,
+.omni-core::after {
+  content: ''; position: absolute; left: 14px; right: 14px; height: 5px; pointer-events: none;
+  background: repeating-linear-gradient(
+    90deg,
+    var(--pin-metal) 0 4px,
+    transparent 4px 12px
+  );
+  opacity: .72;
+  transition: opacity .18s ease, filter .18s ease, background .18s ease;
+}
+.omni-core::before {
+  top: -6px;
+  mask-image: linear-gradient(180deg, #000 0%, #000 100%);
+  border-radius: 2px 2px 0 0;
+}
+.omni-core::after {
+  bottom: -6px;
+  border-radius: 0 0 2px 2px;
+}
+
+/* Energized states: pins light up on focus, URL paste, or API key detection */
+.omni-bar:focus-within .omni-core {
+  border-color: var(--green);
+  box-shadow: inset 0 1px 0 #ffffff18, inset 0 0 0 1px #0a110c, 0 0 0 2px #b8f47724, 0 6px 18px #060b07a8;
+}
+.omni-bar:focus-within .omni-core::before,
+.omni-bar:focus-within .omni-core::after {
+  background: repeating-linear-gradient(90deg, var(--pin-gold) 0 4px, transparent 4px 12px);
+  opacity: 1;
+  filter: drop-shadow(0 0 3px #f6d57a66);
+}
+.omni-bar:focus-within .omni-pins i.p-pwr { background: var(--power); box-shadow: 0 0 6px #ff7d7377; }
+.omni-bar:focus-within .omni-pins i.p-pwr::before { background: var(--power); box-shadow: 0 0 6px var(--power); }
+.omni-bar:focus-within .omni-pins i.p-sig { background: var(--green); box-shadow: 0 0 6px #b8f47777; }
+.omni-bar:focus-within .omni-pins i.p-sig::before { background: var(--green); box-shadow: 0 0 6px var(--green); }
+.omni-bar:focus-within .omni-pins i.p-gnd { background: var(--ground); box-shadow: 0 0 6px #76d4ff77; }
+.omni-bar:focus-within .omni-pins i.p-gnd::before { background: var(--ground); box-shadow: 0 0 6px var(--ground); }
+
+.omni-bar[data-mode="url"] .omni-core {
+  border-color: var(--ground);
+  box-shadow: inset 0 1px 0 #ffffff18, 0 0 0 2px #76d4ff24, 0 6px 18px #060b07a8;
+}
+.omni-bar[data-mode="url"] .omni-core::before,
+.omni-bar[data-mode="url"] .omni-core::after {
+  background: repeating-linear-gradient(90deg, var(--ground) 0 4px, transparent 4px 12px);
+  opacity: .95;
+  filter: drop-shadow(0 0 3px #76d4ff77);
+}
+.omni-bar[data-mode="url"] .omni-pins i,
+.omni-bar[data-mode="url"] .omni-pins i::before {
+  background: var(--ground); box-shadow: 0 0 7px #76d4ff88;
+}
+
+.omni-bar[data-mode="key"] .omni-core {
+  border-color: var(--green);
+  box-shadow: inset 0 1px 0 #ffffff18, 0 0 0 2px #b8f4772e, 0 6px 18px #060b07a8;
+}
+.omni-bar[data-mode="key"] .omni-core::before,
+.omni-bar[data-mode="key"] .omni-core::after {
+  background: repeating-linear-gradient(90deg, var(--green) 0 4px, transparent 4px 12px);
+  opacity: 1;
+  filter: drop-shadow(0 0 4px #b8f47788);
+}
+.omni-bar[data-mode="key"] .omni-pins i,
+.omni-bar[data-mode="key"] .omni-pins i::before {
+  background: var(--green); box-shadow: 0 0 7px #b8f47799;
+}
+
+.omni-badge {
+  position: relative; flex: 0 0 auto; display: inline-flex; align-items: center; gap: 5px;
+  padding: 2px 7px; border-radius: 4px;
+  font: 700 .64rem/1.3 ui-monospace, monospace; letter-spacing: .05em; text-transform: uppercase;
+  color: #b4c7ad; background: #101812; border: 1px solid #304532;
+  user-select: none; white-space: nowrap;
+}
+.omni-badge::before {
+  content: ''; width: 5px; height: 5px; border-radius: 50%;
+  background: #5b7158; box-shadow: inset 0 -1px #0006;
+  transition: background .18s ease, box-shadow .18s ease;
+}
+.omni-bar[data-ai="ready"] .omni-badge::before {
+  background: var(--green); box-shadow: 0 0 6px var(--green);
+}
+.omni-badge[data-mode="url"] { color: #a7e4ff; background: #122630; border-color: #3d7591; }
+.omni-badge[data-mode="url"]::before { background: var(--ground); box-shadow: 0 0 6px var(--ground); }
+.omni-badge[data-mode="key"] { color: #dcffae; background: #1c331a; border-color: #5c9148; }
+.omni-badge[data-mode="key"]::before { background: var(--green); box-shadow: 0 0 7px var(--green); }
+
+#partSearch {
+  flex: 1 1 auto; min-width: 0; height: 28px; padding: 0 4px;
+  border: 0; background: transparent; color: var(--text); font-size: .82rem;
+  outline: none; box-shadow: none;
+}
+#partSearch::placeholder { color: #7f957f; }
+.omni-action {
+  flex: 0 0 auto; height: 26px; padding: 0 10px; border-radius: 4px;
+  font: 700 .72rem/1 ui-monospace, monospace; letter-spacing: .03em; text-transform: uppercase; white-space: nowrap;
+  background: #274025; border: 1px solid #639457; color: #e9ffd1;
+  box-shadow: inset 0 1px 0 #ffffff1a;
+}
+.omni-bar[data-mode="url"] .omni-action { background: #193544; border-color: #5395b6; color: #daf4ff; }
+#supplierSearch {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 5px 10px;
+  font-size: .75rem; color: var(--muted);
+}
 .supplier-recommendation { overflow-wrap: anywhere; }
+.supplier-recommendation strong { color: var(--text); }
 #missingReason { color: var(--muted); }
 #missingReason::before { content: ' · '; }
-.supplier-links, #submitProduct { display: flex; gap: 5px; align-items: center; }
-.supplier-links { flex-wrap: wrap; }
-.supplier-links a, #submitProduct button { padding: 4px 6px; white-space: nowrap; }
-.supplier-links a { border: 1px solid var(--edge); border-radius: 4px; text-decoration: none; }
-#submitProduct { flex: 1 1 310px; }
-#productUrl { flex: 1; padding: 4px 6px; }
-.dock-head input { width: min(190px, 40vw); height: 25px; padding: 2px 7px; font-size: .78rem; }
+.supplier-links { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; }
+.supplier-links a {
+  padding: 2px 7px; white-space: nowrap; border: 1px solid var(--edge); border-radius: 5px;
+  text-decoration: none; font-size: .72rem; background: #1d2a20;
+}
 #hotbar {
-  display: flex; gap: 7px; overflow-x: auto; padding: 2px 2px 4px;
-  scrollbar-color: #6b8461 #19241b; min-height: 70px;
+  display: flex; gap: 6px; overflow-x: auto; padding: 1px 1px 2px;
+  scrollbar-color: #4f664b #161f18; min-height: 62px;
   -webkit-overflow-scrolling: touch;
 }
 .slot {
-  flex: 0 0 84px; min-height: 62px; display: flex; align-items: center; justify-content: center; flex-direction: column; gap: 3px;
-  padding: 4px; background: #293a2c; border: 1.5px solid #4e664b; border-radius: 5px;
-  box-shadow: 0 2px 5px #0d160e80;
-  font: 600 .67rem/1.15 system-ui, sans-serif;
+  flex: 0 0 72px; min-height: 58px; display: flex; align-items: center; justify-content: center; flex-direction: column; gap: 3px;
+  padding: 4px 3px; background: #223025; border: 1px solid #3c523b; border-radius: 6px;
+  font: 600 .64rem/1.15 system-ui, sans-serif; color: var(--text);
+  transition: border-color .14s ease, background-color .14s ease, transform .12s ease;
 }
+.slot:hover { background: #2a3c2d; border-color: #6b8d63; transform: translateY(-1px); }
 .slot > span:last-child {
   display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2;
   overflow: hidden; overflow-wrap: anywhere; text-align: center; width: 100%;
 }
-.slot .block-art { width: 42px; height: 30px; }
-.slot.selected { border-color: var(--green); }
-.slot.recommended { background: #55482b; border-color: #ffd374; color: #fff0b7; }
-.slot small { font: 700 .59rem ui-monospace, monospace; color: #ffd374; }
+.slot .block-art { width: 38px; height: 26px; }
+.slot.selected { border-color: var(--green); background: #263b28; }
+.slot.recommended { background: #4a3f26; border-color: #ffd374; color: #fff0b7; }
+.slot small { font: 700 .56rem ui-monospace, monospace; color: #ffd374; letter-spacing: .03em; }
 
 dialog { width: min(420px, calc(100% - 24px)); background: var(--panel); color: var(--text); border: 1px solid var(--edge); border-radius: 8px; padding: 15px; }
 dialog::backdrop { background: #070c09ba; }
-#aiForm { display: grid; gap: 9px; }
-#aiForm p, #aiForm label { color: var(--muted); font-size: .88rem; line-height: 1.4; }
+#aiForm { display: grid; gap: 10px; }
+#aiForm p, #aiForm label { color: var(--muted); font-size: .84rem; line-height: 1.4; }
 .dialog-head { display: flex; justify-content: space-between; align-items: center; }
-#aiForm button, #aiForm input { padding: 7px; }
-#connect { background: #344f30; }
+.llm-settings { display: grid; gap: 8px; }
+.llm-field { display: grid; gap: 3px; }
+.llm-field span { font-size: .74rem; color: var(--muted); }
+.llm-field input, .llm-field select { width: 100%; padding: 6px 8px; font-size: .84rem; }
+.llm-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 2px; }
+#aiForm button { padding: 7px 10px; }
+#saveLlmKey { background: #344f30; border-color: #629356; color: #eaffd4; }
+#clearLlmKey { background: #3b2321; border-color: #7c4540; color: #ffc6c0; }
+#connect { background: #243327; }
 
 @media (max-width: 680px) {
   .topbar {
@@ -437,8 +590,12 @@ dialog::backdrop { background: #070c09ba; }
   .pin { gap: 2px; font-size: .63rem; }
   .rails { gap: 1px; grid-template-columns: minmax(0, 1fr) minmax(0, 44%) minmax(0, 1fr); }
   .block-main .block-art { height: clamp(66px, 20vw, 106px); }
-  .slot .block-art { width: 38px; height: 28px; }
-  .slot { flex-basis: 74px; min-height: 58px; }
+  .omni-pins i { width: 9px; }
+  .omni-core { padding: 3px 5px 3px 7px; gap: 5px; }
+  .omni-core::before, .omni-core::after { left: 10px; right: 10px; }
+  .slot .block-art { width: 34px; height: 24px; }
+  .slot { flex-basis: 66px; min-height: 54px; }
+  #partSearch { font-size: .8rem; }
 }
 
 @media (pointer: coarse) {

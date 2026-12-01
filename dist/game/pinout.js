@@ -32,6 +32,23 @@
   let autosaveTimer = 0;
   const AUTOSAVE_KEY = 'mcc-blockcraft-pinout-autosave-v1';
   const SAVED_LIST_KEY = 'mcc-blockcraft-pinout-saved-v1';
+  const LLM_KEY = 'mcc-blockcraft-pinout-llm-v1';
+  const LLM_PROVIDER_META = {
+    openai: { label: 'OpenAI', protocol: 'openai', baseUrl: 'https://api.openai.com/v1', defaultModel: 'gpt-4.1-mini' },
+    anthropic: { label: 'Claude', protocol: 'anthropic', baseUrl: 'https://api.anthropic.com/v1', defaultModel: 'claude-sonnet-4-20250514' },
+    gemini: { label: 'Gemini', protocol: 'gemini', baseUrl: 'https://generativelanguage.googleapis.com/v1beta', defaultModel: 'gemini-2.5-flash' },
+    openrouter: { label: 'OpenRouter', protocol: 'openai', baseUrl: 'https://openrouter.ai/api/v1', defaultModel: 'openai/gpt-4.1-mini' },
+    groq: { label: 'Groq', protocol: 'openai', baseUrl: 'https://api.groq.com/openai/v1', defaultModel: 'llama-3.3-70b-versatile' },
+    xai: { label: 'xAI', protocol: 'openai', baseUrl: 'https://api.x.ai/v1', defaultModel: 'grok-3-mini' },
+    deepseek: { label: 'DeepSeek', protocol: 'openai', baseUrl: 'https://api.deepseek.com/v1', defaultModel: 'deepseek-chat' },
+    mistral: { label: 'Mistral', protocol: 'openai', baseUrl: 'https://api.mistral.ai/v1', defaultModel: 'mistral-small-latest' },
+    together: { label: 'Together', protocol: 'openai', baseUrl: 'https://api.together.xyz/v1', defaultModel: 'meta-llama/Llama-3.3-70B-Instruct-Turbo' },
+    fireworks: { label: 'Fireworks', protocol: 'openai', baseUrl: 'https://api.fireworks.ai/inference/v1', defaultModel: 'accounts/fireworks/models/llama-v3p3-70b-instruct' },
+    custom: { label: 'Custom LLM', protocol: 'openai', baseUrl: '', defaultModel: 'gpt-4o-mini' }
+  };
+  let llmConfig = null;
+  let localLlmProxyAvailable = false;
+  let bridgeVersion = '';
   let project;
   let mission;
   let activeMissionKey = workbench;
@@ -287,7 +304,8 @@
     const items = [];
     if (mission === workbench) {
       const next = proposal?.result.additions[proposal.approved];
-      const query = $('partSearch').value.trim().toLowerCase();
+      const parsed = parseOmniInput($('partSearch').value);
+      const query = parsed.mode === 'search' ? parsed.query.toLowerCase() : '';
       const found = lookup?.part;
       const rec = activeBoardRecommendation();
       const swapDef = rec ? registry.get(rec.boardId) : null;
@@ -697,7 +715,10 @@
         ? boardName + ' powered · Tap a part below or drag pins to wire'
         : revealed.size ? tally + ' drawn · Drag between pins to wire' : 'Tap a part below or drag between pins to wire';
     }
-    if (waiting) text = 'Codex is finding pins for ' + caption(project.nodes.find(node => node.id === waiting.id), true) + '…';
+    if (waiting) {
+      const planner = llmConfig ? (LLM_PROVIDER_META[llmConfig.provider]?.label || 'AI') : 'Codex';
+      text = planner + ' is finding pins for ' + caption(project.nodes.find(node => node.id === waiting.id), true) + '…';
+    }
     if (proposal) {
       const next = proposal.result.additions[proposal.approved];
       text = caption(next, true) + (proposal.summary ? ' · ' + proposal.summary : ' · Add from the first slot.');
@@ -710,30 +731,24 @@
       }
     }
     const part = missingComponent();
-    progress.textContent = part?.reason ? 'Part needed' : message || text;
+    const scraping = Boolean(lookup && ['queued', 'scraping'].includes(lookup.status));
+    const lookupNote = scraping ? 'Scraping product link…'
+      : lookup?.part ? 'Scraped part ready · tap the first block below'
+      : lookup?.message || '';
+    progress.textContent = part?.reason ? 'Part needed' : message || lookupNote || text;
     progress.classList.toggle('complete', complete);
     $('supplierSearch').hidden = !part;
-    const scraping = Boolean(lookup && ['queued', 'scraping'].includes(lookup.status));
-    $('submitProduct').hidden = !scraperAvailable;
-    $('submitScraper').disabled = scraping;
     if (part) {
       $('missingPart').textContent = part.name;
-      $('missingReason').textContent = part.reason || '';
-      $('missingReason').hidden = !part.reason;
+      $('missingReason').textContent = part.reason || (scraperAvailable ? 'Paste product URL above to import' : '');
+      $('missingReason').hidden = !$('missingReason').textContent;
       for (const [id, filter] of [['searchWeb', ''], ['searchAdafruit', ' site:adafruit.com/product'], ['searchPololu', ' site:pololu.com/product']]) {
         const url = new URL('https://www.google.com/search');
         url.searchParams.set('q', part.name + filter);
         $(id).href = url.href;
       }
     }
-    const hint = rec ? 'Recommended main board: tap SWAP BOARD in the first slot'
-      : proposal ? 'Required block highlighted in the first slot'
-      : lookup?.part ? 'Tap the first block to use the catalog match'
-      : scraping ? 'Supplier scraper is processing your link…'
-      : lookup?.message ? lookup.message
-      : mission === workbench ? catalog.length + ' catalog blocks · scroll or search'
-      : 'Click a block to discover its wires';
-    $('hotbarHint').textContent = hint;
+    syncOmniBar();
   }
 
   function renderUseImage() {
@@ -2585,10 +2600,193 @@
 
   const timeout = milliseconds => ({ signal: AbortSignal.timeout?.(milliseconds) });
 
+  function maskKey(key) {
+    if (!key) return '';
+    return key.length <= 10 ? '••••••' : key.slice(0, 6) + '…' + key.slice(-4);
+  }
+
+  function detectProviderFromKey(apiKey) {
+    if (apiKey.startsWith('sk-ant-')) return 'anthropic';
+    if (apiKey.startsWith('sk-or-v1-') || apiKey.startsWith('sk-or-')) return 'openrouter';
+    if (/^AIza[0-9A-Za-z_-]{25,}$/.test(apiKey)) return 'gemini';
+    if (/^gsk_[0-9A-Za-z_-]{20,}$/.test(apiKey)) return 'groq';
+    if (/^xai-[0-9A-Za-z_-]{20,}$/.test(apiKey)) return 'xai';
+    if (/^fw_[0-9A-Za-z_-]{16,}$/.test(apiKey)) return 'fireworks';
+    if (/^sk-(?:proj-)?[0-9A-Za-z_-]{20,}$/.test(apiKey)) return 'openai';
+    return null;
+  }
+
+  function parseOmniInput(rawValue) {
+    const raw = String(rawValue || '').trim();
+    if (!raw) return { mode: 'search', query: '' };
+
+    // Explicit provider syntax: "provider:key", "provider:key|model", or "custom:https://...|key|model"
+    const explicit = /^(openai|anthropic|claude|gemini|openrouter|groq|xai|deepseek|mistral|together|fireworks|custom)\s*[:=]\s*(.+)$/i.exec(raw);
+    if (explicit) {
+      let provider = explicit[1].toLowerCase();
+      if (provider === 'claude') provider = 'anthropic';
+      const rest = explicit[2].trim();
+      if (provider === 'custom') {
+        const [baseUrl = '', apiKey = '', model = ''] = rest.split('|').map(part => part.trim());
+        if (baseUrl && apiKey.length >= 8 && !/\s/.test(apiKey)) {
+          return { mode: 'key', provider, label: LLM_PROVIDER_META.custom.label, apiKey, baseUrl, model };
+        }
+      } else {
+        const [apiKey = '', model = ''] = rest.split('|').map(part => part.trim());
+        if (apiKey.length >= 8 && !/\s/.test(apiKey)) {
+          return { mode: 'key', provider, label: LLM_PROVIDER_META[provider].label, apiKey, baseUrl: '', model };
+        }
+      }
+    }
+
+    // Auto-detected API key (single token with known LLM prefix)
+    if (!/\s/.test(raw)) {
+      const detected = detectProviderFromKey(raw);
+      if (detected) {
+        return { mode: 'key', provider: detected, label: LLM_PROVIDER_META[detected].label, apiKey: raw, baseUrl: '', model: '' };
+      }
+    }
+
+    // Product URL (full https:// URL or bare adafruit.com / pololu.com link)
+    if (!/\s/.test(raw) && (/^https?:\/\/\S+/i.test(raw) || /^(?:www\.)?(?:adafruit|pololu)\.com\/\S+/i.test(raw))) {
+      const normalized = /^https?:\/\//i.test(raw) ? raw : 'https://' + raw;
+      try {
+        const parsed = new URL(normalized);
+        if (parsed.hostname.includes('.')) return { mode: 'url', url: parsed.href };
+      } catch { /* fall through to search */ }
+    }
+
+    return { mode: 'search', query: raw };
+  }
+
+  function loadStoredLlmConfig() {
+    try {
+      const raw = window.localStorage?.getItem(LLM_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed.apiKey !== 'string' || parsed.apiKey.length < 8) return null;
+      const provider = LLM_PROVIDER_META[parsed.provider] ? parsed.provider : (detectProviderFromKey(parsed.apiKey) || 'openai');
+      return {
+        provider,
+        apiKey: parsed.apiKey.trim(),
+        model: typeof parsed.model === 'string' ? parsed.model.trim() : '',
+        baseUrl: typeof parsed.baseUrl === 'string' ? parsed.baseUrl.trim() : ''
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  function saveLlmConfig(next) {
+    const provider = LLM_PROVIDER_META[next.provider] ? next.provider : (detectProviderFromKey(next.apiKey) || 'openai');
+    const clean = {
+      provider,
+      apiKey: String(next.apiKey || '').trim(),
+      model: String(next.model || '').trim(),
+      baseUrl: String(next.baseUrl || '').trim()
+    };
+    if (clean.apiKey.length < 8 || /\s/.test(clean.apiKey)) {
+      throw Error('Enter a valid LLM API key.');
+    }
+    if (provider === 'custom' && !/^https?:\/\/\S+/i.test(clean.baseUrl)) {
+      throw Error('Custom LLM requires an HTTPS base URL (e.g. https://api.example.com/v1).');
+    }
+    llmConfig = clean;
+    try { window.localStorage?.setItem(LLM_KEY, JSON.stringify(clean)); } catch { /* ignore quota errors */ }
+    syncAiUi();
+  }
+
+  function clearLlmConfig() {
+    llmConfig = null;
+    try { window.localStorage?.removeItem(LLM_KEY); } catch { /* ignore */ }
+    syncAiUi();
+  }
+
+  function aiReady() {
+    return Boolean(llmConfig || bridgeReady);
+  }
+
+  function syncAiUi() {
+    const meta = llmConfig ? LLM_PROVIDER_META[llmConfig.provider] : null;
+    const ready = aiReady();
+    const aiBtn = $('aiSettings');
+    aiBtn.classList.toggle('ready', ready);
+    if ($('omniForm')) $('omniForm').dataset.ai = ready ? 'ready' : 'idle';
+    aiBtn.title = llmConfig
+      ? `AI ready · ${meta?.label || 'LLM'} (${llmConfig.model || meta?.defaultModel || 'default'})`
+      : bridgeReady ? 'AI ready · Local Codex bridge' : 'AI settings';
+
+    const statusEl = $('providerStatus');
+    if (llmConfig) {
+      const via = local && localLlmProxyAvailable ? 'via local server' : 'direct from browser';
+      statusEl.textContent = `Using ${meta?.label || llmConfig.provider} (${llmConfig.model || meta?.defaultModel || 'default'}) · key ${maskKey(llmConfig.apiKey)} · ${via}`;
+    } else if (bridgeReady) {
+      statusEl.textContent = 'Connected · ' + (bridgeVersion || 'Local Codex bridge');
+    } else if (!local) {
+      statusEl.textContent = 'Paste any LLM API key in the bottom bar (or below) to enable AI auto-wiring.';
+    } else {
+      statusEl.textContent = 'Local Codex bridge not detected. Paste any LLM API key below or in the bottom bar.';
+    }
+
+    const providerSelect = $('llmProvider');
+    const keyInput = $('llmApiKey');
+    const modelInput = $('llmModel');
+    const baseInput = $('llmBaseUrl');
+    const clearBtn = $('clearLlmKey');
+    if (providerSelect && document.activeElement !== providerSelect) {
+      providerSelect.value = llmConfig ? llmConfig.provider : 'auto';
+    }
+    if (keyInput && document.activeElement !== keyInput) {
+      keyInput.value = llmConfig ? llmConfig.apiKey : '';
+    }
+    if (modelInput && document.activeElement !== modelInput) {
+      modelInput.value = llmConfig ? llmConfig.model : '';
+      modelInput.placeholder = meta?.defaultModel || 'Default for provider';
+    }
+    if (baseInput && document.activeElement !== baseInput) {
+      baseInput.value = llmConfig ? llmConfig.baseUrl : '';
+    }
+    if ($('llmBaseUrlField')) {
+      const currentProv = providerSelect ? providerSelect.value : 'auto';
+      $('llmBaseUrlField').hidden = currentProv !== 'custom';
+    }
+    if (clearBtn) clearBtn.hidden = !llmConfig;
+  }
+
+  function syncOmniBar() {
+    const form = $('omniForm');
+    const badge = $('omniMode');
+    const action = $('omniAction');
+    if (!form || !badge || !action) return;
+    const parsed = parseOmniInput($('partSearch').value);
+    const scraping = Boolean(lookup && ['queued', 'scraping'].includes(lookup.status));
+    form.dataset.mode = parsed.mode;
+    badge.dataset.mode = parsed.mode;
+    if (parsed.mode === 'key') {
+      badge.textContent = parsed.label + ' key';
+      action.textContent = 'Use key';
+      action.hidden = false;
+      action.disabled = false;
+    } else if (parsed.mode === 'url') {
+      badge.textContent = 'URL';
+      action.textContent = scraping ? 'Scraping…' : 'Add part';
+      action.hidden = false;
+      action.disabled = scraping;
+    } else {
+      badge.textContent = 'Search';
+      action.textContent = 'Add';
+      const hasMatches = mission === workbench && parsed.query.length > 0 && matchingParts(parsed.query.toLowerCase()).length > 0;
+      action.hidden = !hasMatches;
+      action.disabled = false;
+    }
+  }
+
   function missingComponent() {
     if (mission !== workbench) return null;
-    const name = $('partSearch').value.trim();
-    if (name.length >= 2 && !matchingParts(name.toLowerCase()).length) return { name };
+    const parsed = parseOmniInput($('partSearch').value);
+    if (parsed.mode === 'search' && parsed.query.length >= 2 && !matchingParts(parsed.query.toLowerCase()).length) {
+      return { name: parsed.query };
+    }
     return missing;
   }
 
@@ -2617,17 +2815,25 @@
     if (lookup === current) updateView();
   }
 
-  async function submitProduct(event) {
-    event.preventDefault();
-    const part = missingComponent();
-    if (!part || !scraperAvailable || $('submitScraper').disabled) return;
-    const current = { name: part.name, target: part.target, status: 'queued' };
+  async function submitProductUrl(url) {
+    const scraping = Boolean(lookup && ['queued', 'scraping'].includes(lookup.status));
+    if (scraping) return;
+    if (!scraperAvailable) {
+      message = 'Start the local Canvas server to scrape product URLs.';
+      updateStatus();
+      return;
+    }
+    const part = missing;
+    const current = { name: part?.name || url, target: part?.target, status: 'queued' };
     lookup = current;
+    $('partSearch').value = '';
+    message = '';
+    renderHotbar();
     updateStatus();
     try {
       const { job } = await getJSON('/api/catalog/scrape', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ url: $('productUrl').value.trim(), missingPart: part.name })
+        body: JSON.stringify({ url, missingPart: part?.name || undefined })
       });
       if (lookup !== current) return;
       Object.assign(current, job);
@@ -2640,13 +2846,46 @@
     }
   }
 
+  function handleOmniSubmit(event) {
+    event.preventDefault();
+    const parsed = parseOmniInput($('partSearch').value);
+    if (parsed.mode === 'key') {
+      try {
+        saveLlmConfig(parsed);
+        $('partSearch').value = '';
+        const meta = LLM_PROVIDER_META[llmConfig.provider];
+        message = `AI ready · ${meta?.label || llmConfig.provider} (${llmConfig.model || meta?.defaultModel || 'default'})`;
+        renderHotbar();
+        updateStatus();
+      } catch (error) {
+        message = error.message;
+        updateStatus();
+      }
+      return;
+    }
+    if (parsed.mode === 'url') {
+      void submitProductUrl(parsed.url);
+      return;
+    }
+    if (mission === workbench && parsed.query) {
+      const matches = matchingParts(parsed.query.toLowerCase());
+      if (matches.length) {
+        const controller = project.nodes[0];
+        const first = matches[0];
+        $('partSearch').value = '';
+        renderHotbar();
+        if (controller.type === first.id) choose(controller.id);
+        else addFromHotbar(first.id);
+      }
+    }
+  }
+
   function useFoundPart() {
     if (!lookup?.part || waiting || proposal) return;
     const { target, part } = lookup;
     lookup = null;
     missing = null;
     boardSuggestion = null;
-    $('productUrl').value = '';
     $('partSearch').value = '';
     if (target && project.nodes.some(node => node.id === target)) {
       choose(target, undefined, false);
@@ -2656,11 +2895,92 @@
     }
   }
 
+  function parseJsonPlan(rawText) {
+    const trimmed = String(rawText || '').trim();
+    const stripped = trimmed.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
+    try { return JSON.parse(stripped); } catch {
+      const start = stripped.indexOf('{');
+      const end = stripped.lastIndexOf('}');
+      if (start >= 0 && end > start) return JSON.parse(stripped.slice(start, end + 1));
+      throw new SyntaxError('Invalid JSON plan.');
+    }
+  }
+
+  async function runDirectBrowserPinout(id, preferredPart) {
+    const meta = LLM_PROVIDER_META[llmConfig.provider] || LLM_PROVIDER_META.openai;
+    const modelName = llmConfig.model || meta.defaultModel;
+    const baseUrl = (llmConfig.baseUrl || meta.baseUrl).replace(/\/+$/, '');
+    const context = {
+      target: id,
+      preferredPart: preferredPart || undefined,
+      components: project.nodes.map(node => ({
+        id: node.id,
+        type: node.type,
+        name: registry.get(node.type)?.name || node.type,
+        pins: model.pins(project, node).map(p => ({ id: p.id, name: p.name, kind: p.kind, optional: p.optional || undefined }))
+      })),
+      wires: project.wires.map(w => {
+        const fromNode = project.nodes.find(n => n.id === w.from);
+        const toNode = project.nodes.find(n => n.id === w.to);
+        return [w.from, model.pins(project, fromNode)[w.pin]?.id || w.pin, w.to, model.pins(project, toNode)[w.toPin ?? 0]?.id || (w.toPin ?? 0)];
+      }),
+      availableParts: catalog.slice(0, 60).map(def => ({
+        id: def.id, name: def.name, category: def.category,
+        pins: (def.pins || []).map(p => ({ id: p.id, name: p.name, kind: p.kind }))
+      }))
+    };
+    const prompt = [
+      'You are the wiring planner for Microcontrollers Canvas. Plan a safe connection between the target component and the controller, preserving existing wires. Return ONLY JSON matching:',
+      '{"summary":"One short sentence","missingPart":"","recommendedBoard":"","parts":[{"id":"support1","type":"catalog-type","ohms":220}],"directions":[{"node":"controller","pin":"D1","kind":"input"}],"wires":[{"from":{"node":"controller","pin":"D1"},"to":{"node":"support1","pin":"a"}}]}',
+      JSON.stringify(context)
+    ].join('\n\n');
+
+    let text = '';
+    if (meta.protocol === 'gemini') {
+      const endpoint = `${baseUrl}/models/${encodeURIComponent(modelName)}:generateContent?key=${encodeURIComponent(llmConfig.apiKey)}`;
+      const res = await fetch(endpoint, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ contents: [{ role: 'user', parts: [{ text: prompt }] }], generationConfig: { responseMimeType: 'application/json', temperature: 0.2 } })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw Error(data?.error?.message || `Gemini request failed (${res.status}).`);
+      text = (data?.candidates?.[0]?.content?.parts || []).map(p => p?.text || '').join('');
+    } else if (meta.protocol === 'anthropic') {
+      const res = await fetch(`${baseUrl}/messages`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-api-key': llmConfig.apiKey,
+          'anthropic-version': '2023-06-01',
+          'anthropic-dangerous-direct-browser-access': 'true'
+        },
+        body: JSON.stringify({ model: modelName, max_tokens: 2048, temperature: 0.2, messages: [{ role: 'user', content: prompt }] })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw Error(data?.error?.message || `Anthropic request failed (${res.status}).`);
+      text = (data?.content || []).filter(b => b?.type === 'text').map(b => b.text).join('');
+    } else {
+      const endpoint = baseUrl.endsWith('/chat/completions') ? baseUrl : `${baseUrl}/chat/completions`;
+      const headers = { 'Content-Type': 'application/json', Authorization: `Bearer ${llmConfig.apiKey}` };
+      const res = await fetch(endpoint, {
+        method: 'POST', headers,
+        body: JSON.stringify({
+          model: modelName, temperature: 0.2, response_format: { type: 'json_object' },
+          messages: [{ role: 'system', content: 'Return only valid JSON.' }, { role: 'user', content: prompt }]
+        })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw Error(data?.error?.message || `${meta.label} request failed (${res.status}).`);
+      text = data?.choices?.[0]?.message?.content || '';
+    }
+    return parseJsonPlan(text);
+  }
+
   async function requestPinout(id, preferredPart) {
     if (waiting || proposal) return;
-    if (!bridgeReady) {
+    if (!aiReady()) {
       const targetNode = project.nodes.find(node => node.id === id);
-      message = (targetNode ? 'Added ' + caption(targetNode, true) + ' · ' : '') + 'Drag between pins to wire (or tap AI for Codex).';
+      message = (targetNode ? 'Added ' + caption(targetNode, true) + ' · ' : '') + 'Drag pins to wire, or paste an LLM API key below.';
       updateStatus();
       return;
     }
@@ -2672,10 +2992,16 @@
     renderDetails();
     updateStatus();
     try {
-      const { plan } = await getJSON('/api/codex/pinout', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ project, target: id, preferredPart })
-      });
+      let plan;
+      if (local && (localLlmProxyAvailable || !llmConfig)) {
+        const res = await getJSON('/api/codex/pinout', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ project, target: id, preferredPart, llm: llmConfig || undefined })
+        });
+        plan = res.plan;
+      } else {
+        plan = await runDirectBrowserPinout(id, preferredPart);
+      }
       if (base !== project) return;
       const result = applyPlan(project, id, plan, registry, model);
       if (typeof plan.summary === 'string' && plan.summary.trim()) nodeRemarks.set(id, plan.summary.trim());
@@ -3295,13 +3621,15 @@
     lookup = null;
     missing = null;
     boardSuggestion = null;
-    $('productUrl').value = '';
     message = '';
     revealed = new Set();
     $('buildUses').open = false;
     $('pinDetails').open = false;
     $('partSearch').value = '';
-    $('partSearch').hidden = targetMission !== workbench;
+    $('partSearch').placeholder = targetMission === workbench
+      ? 'Search parts, paste Adafruit/Pololu URL, or paste LLM API key…'
+      : 'Paste an LLM API key, or switch to My Workbench to search parts…';
+    syncOmniBar();
     gutterMinimums.fill(0);
     for (const style of gutterStyles) surface.style.removeProperty(style);
     hotbar.scrollLeft = 0;
@@ -3531,7 +3859,9 @@
 
   function scheduleMissingSearch() {
     clearTimeout(searchLogTimer);
-    const name = $('partSearch').value.normalize('NFKC').replace(/\s+/g, ' ').trim();
+    const parsed = parseOmniInput($('partSearch').value);
+    if (parsed.mode !== 'search') return;
+    const name = parsed.query.normalize('NFKC').replace(/\s+/g, ' ').trim();
     const query = name.toLowerCase();
     if (!missingHistoryAvailable || mission !== workbench || name.length < 2 || recordedSearches.has(query)) return;
     searchLogTimer = setTimeout(async () => {
@@ -3547,27 +3877,28 @@
 
   async function checkBridge() {
     $('connect').disabled = true;
-    $('providerStatus').textContent = 'Checking the local Codex bridge…';
+    $('providerStatus').textContent = 'Checking the local Canvas AI bridge…';
     try {
-      if (!local) throw Error('Codex runs through the local Microcontrollers Canvas server. This copy has playable Canvas circuits.');
+      if (!local) throw Error('Static mode · Paste any LLM API key in the bottom bar to enable AI wiring.');
       const status = await getJSON('/api/codex/status', timeout(6500));
-      if (!status.available) throw Error(status.error || 'Codex is unavailable.');
-      if (!status.pinout) throw Error('Restart the local Canvas server to load the pinout bridge.');
-      bridgeReady = true;
+      localLlmProxyAvailable = Boolean(status.pinoutLlm);
+      bridgeReady = Boolean(status.available && status.pinout);
+      bridgeVersion = status.version || '';
       useImagesAvailable = Boolean(status.pinoutImages);
       useImageUnavailableReason = status.pinoutImageError || '';
       scraperAvailable = Boolean(status.partScraper);
       missingHistoryAvailable = Boolean(status.missingParts);
-      $('providerStatus').textContent = 'Connected · ' + status.version;
     } catch (error) {
       bridgeReady = false;
+      bridgeVersion = '';
+      localLlmProxyAvailable = false;
       useImagesAvailable = false;
       useImageUnavailableReason = '';
       scraperAvailable = false;
       missingHistoryAvailable = false;
-      $('providerStatus').textContent = error.message;
+      if (!llmConfig) $('providerStatus').textContent = error.message;
     } finally {
-      $('aiSettings').classList.toggle('ready', bridgeReady);
+      syncAiUi();
       $('connect').disabled = false;
       if (project) {
         updateStatus();
@@ -3577,6 +3908,8 @@
   }
 
   async function boot() {
+    llmConfig = loadStoredLlmConfig();
+    syncAiUi();
     const saved = await getJSON(pinoutDataUrl);
     demos = saved.templates;
     starterDefinitions = new Map(saved.definitions.map(def => [def.id, def]));
@@ -3610,7 +3943,7 @@
       loadDemos();
       void checkBridge();
     }
-    const startId = bridgeReady ? workbench : missions.keys().next().value || workbench;
+    const startId = aiReady() ? workbench : missions.keys().next().value || workbench;
     chooseMission(startId, { snapshot: startId === workbench ? initialAutosave : null });
   }
 
@@ -3649,14 +3982,49 @@
   $('zoomOut').addEventListener('click', () => animateZoomTo(zoom / 1.2));
   $('zoomReset').addEventListener('click', () => animateZoomTo(1, true));
   $('partSearch').addEventListener('input', () => {
-    if (lookup && !lookup.target && lookup.name.toLowerCase() !== $('partSearch').value.trim().toLowerCase()) lookup = null;
+    const parsed = parseOmniInput($('partSearch').value);
+    if (parsed.mode === 'search' && lookup && !lookup.target && lookup.name.toLowerCase() !== parsed.query.toLowerCase()) lookup = null;
+    syncOmniBar();
     renderHotbar();
     updateStatus();
     scheduleMissingSearch();
   });
-  $('submitProduct').addEventListener('submit', submitProduct);
-  $('aiSettings').addEventListener('click', () => $('settings').showModal());
+  $('omniForm').addEventListener('submit', handleOmniSubmit);
+  $('aiSettings').addEventListener('click', () => {
+    syncAiUi();
+    $('settings').showModal();
+  });
   $('closeSettings').addEventListener('click', () => $('settings').close());
+  $('llmProvider').addEventListener('change', () => {
+    const prov = $('llmProvider').value;
+    $('llmBaseUrlField').hidden = prov !== 'custom';
+    const meta = LLM_PROVIDER_META[prov];
+    $('llmModel').placeholder = meta?.defaultModel || 'Default for provider';
+  });
+  $('llmSettingsForm').addEventListener('submit', event => {
+    event.preventDefault();
+    const provVal = $('llmProvider').value;
+    const rawKey = $('llmApiKey').value.trim();
+    const parsed = parseOmniInput(rawKey);
+    const apiKey = parsed.mode === 'key' ? parsed.apiKey : rawKey;
+    const provider = provVal === 'auto' ? (parsed.mode === 'key' ? parsed.provider : (detectProviderFromKey(apiKey) || 'openai')) : provVal;
+    const model = $('llmModel').value.trim() || (parsed.mode === 'key' ? parsed.model : '');
+    const baseUrl = $('llmBaseUrl').value.trim() || (parsed.mode === 'key' ? parsed.baseUrl : '');
+    try {
+      saveLlmConfig({ provider, apiKey, model, baseUrl });
+      const meta = LLM_PROVIDER_META[llmConfig.provider];
+      message = `AI ready · ${meta?.label || llmConfig.provider} (${llmConfig.model || meta?.defaultModel || 'default'})`;
+      updateStatus();
+      $('settings').close();
+    } catch (error) {
+      $('providerStatus').textContent = error.message;
+    }
+  });
+  $('clearLlmKey').addEventListener('click', () => {
+    clearLlmConfig();
+    message = bridgeReady ? 'Switched back to local Codex bridge' : 'Cleared saved API key';
+    updateStatus();
+  });
   $('connect').addEventListener('click', checkBridge);
   const resizeCanvas = new ResizeObserver(() => {
     const width = viewport.clientWidth;

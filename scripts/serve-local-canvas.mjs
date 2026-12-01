@@ -11,6 +11,7 @@ import { gemini } from './gemini-local.mjs';
 import { supplierProduct, missingPartName, createPartScraper } from './pinout-part-worker.mjs';
 import { createPinoutPlanCache, createCodexRemarkLog, planCacheKeys } from './pinout-plan-cache.mjs';
 import { createPinoutUseImages, pinoutImageScene } from './pinout-use-image.mjs';
+import { normalizeLlmConfig, runPinoutLlm } from './pinout-llm.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const dist = path.join(root, 'dist');
@@ -305,12 +306,18 @@ const server = http.createServer(async (req, res) => {
   if (url.pathname === '/api/deploy/vercel') return api(deployVercelHandler, req, res, url.pathname);
   if (url.pathname === '/api/codex/status' && req.method === 'GET') {
     const version = await codexVersion();
-    return send(res, version ? 200 : 503, version ? {
-      available: true, version, pinout: true, partScraper: true, missingParts: true,
+    return send(res, 200, {
+      available: Boolean(version),
+      version: version || undefined,
+      error: version ? undefined : 'Codex CLI was not found. Paste any LLM API key in the bottom bar or install Codex.',
+      pinout: true,
+      pinoutLlm: true,
+      partScraper: true,
+      missingParts: true,
       pinoutImages: !pinoutImages.configurationError,
       pinoutImageProvider: pinoutImages.provider,
       pinoutImageError: pinoutImages.configurationError || undefined
-    } : { available: false, error: 'Codex CLI was not found. Install and sign in to Codex in Termux.' });
+    });
   }
   if (url.pathname === '/api/codex/pinout-image' && req.method === 'POST') {
     if (pinoutImages.configurationError) return send(res, 503, { error: pinoutImages.configurationError });
@@ -468,10 +475,19 @@ const server = http.createServer(async (req, res) => {
     let body;
     try { body = await requestBody(req, 256 * 1024); }
     catch (error) { return send(res, 400, { error: error.message }); }
-    const { project, target, preferredPart } = body || {};
+    const { project, target, preferredPart, llm } = body || {};
     if (!Array.isArray(project?.nodes) || project.nodes.length < 2 || project.nodes.length > 150 || project.boards?.length ||
         !project.nodes.slice(1).some(node => node?.id === target)) {
       return send(res, 400, { error: 'Choose a part on the pinout workbench.' });
+    }
+    let llmConfig = null;
+    if (llm) {
+      try {
+        llmConfig = normalizeLlmConfig(llm);
+      } catch (error) {
+        return send(res, 400, { error: error.message });
+      }
+      if (!llmConfig) return send(res, 400, { error: 'Invalid LLM API key configuration.' });
     }
     let started = false;
     let targetType = '';
@@ -579,12 +595,17 @@ const server = http.createServer(async (req, res) => {
       } finally { pinoutRegistry.replace(previous); }
       const cached = Boolean(plan);
       if (!plan) {
-        if (codexBusy) return send(res, 429, { error: 'Codex is finishing another request. Tap the block to retry.' });
-        codexBusy = true;
-        started = true;
+        if (!llmConfig) {
+          if (codexBusy) return send(res, 429, { error: 'Codex is finishing another request. Tap the block to retry.' });
+          codexBusy = true;
+          started = true;
+        }
         let instructions = prompt;
+        const plannerLabel = llmConfig ? `${llmConfig.label} (${llmConfig.model})` : 'Codex';
         for (let attempt = 0; attempt < 2; attempt++) {
-          const reply = await runCodex(instructions, { pinout: true });
+          const reply = llmConfig
+            ? await runPinoutLlm(instructions, llmConfig)
+            : await runCodex(instructions, { pinout: true });
           try {
             const candidate = parseCodexReply(reply);
             pinoutRegistry.replace(catalog);
@@ -595,7 +616,7 @@ const server = http.createServer(async (req, res) => {
             const reason = error instanceof SyntaxError ? 'The previous response was not valid JSON.' : error.message;
             validationErrors.push(reason);
             if (attempt > 0) throw error;
-            console.warn(`[codex-bridge] ${ts()} retrying pinout for ${keys.target.type}: ${reason}`);
+            console.warn(`[pinout-planner] ${ts()} retrying (${plannerLabel}) for ${keys.target.type}: ${reason}`);
             instructions = [prompt, 'Canvas rejected the previous plan. Use the validation feedback below to fix it, or return an empty route if no safe connection exists. Return the complete JSON plan.', JSON.stringify({ reason, previousReply: reply.slice(0, 8000) })].join('\n\n');
           } finally { pinoutRegistry.replace(previous); }
         }

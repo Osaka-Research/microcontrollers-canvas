@@ -318,3 +318,58 @@ test('two-resistor voltage divider validates cleanly while breadboard power-grou
   const w2 = model.connection(shortProj, { id: 'controller', pin: d2 }, { id: 'r1', pin: 1 });
   assert.equal(w2, null);
 });
+
+test('universal pinout LLM adapter supports OpenAI, Anthropic, Gemini, OpenRouter, and custom endpoints', async () => {
+  const { normalizeLlmConfig, runPinoutLlm } = await import('../scripts/pinout-llm.mjs');
+
+  assert.equal(normalizeLlmConfig({ apiKey: 'sk-ant-api03-1234567890abcdef' }).provider, 'anthropic');
+  assert.equal(normalizeLlmConfig({ apiKey: 'sk-or-v1-1234567890abcdef123456' }).provider, 'openrouter');
+  assert.equal(normalizeLlmConfig({ apiKey: 'AIzaSyD-1234567890abcdefghijklmno' }).provider, 'gemini');
+  assert.equal(normalizeLlmConfig({ apiKey: 'gsk_1234567890abcdefghijklmnop' }).provider, 'groq');
+  assert.equal(normalizeLlmConfig({ apiKey: 'xai-1234567890abcdefghijklmnop' }).provider, 'xai');
+  assert.equal(normalizeLlmConfig({ apiKey: 'sk-proj-1234567890abcdefghijklmnop' }).provider, 'openai');
+  assert.throws(() => normalizeLlmConfig({ provider: 'custom', apiKey: 'my-secret-key-1234', baseUrl: 'javascript:alert(1)' }));
+
+  // Gemini wire protocol
+  const geminiText = await runPinoutLlm('plan', { apiKey: 'AIzaSyD-1234567890abcdefghijklmno' }, {
+    fetchImpl: async (url, init) => {
+      assert.match(url, /generativelanguage\.googleapis\.com\/v1beta\/models\/gemini-2\.5-flash:generateContent/);
+      assert.equal(init.method, 'POST');
+      return Response.json({ candidates: [{ content: { parts: [{ text: '{"summary":"ok","parts":[],"directions":[],"wires":[]}' }] } }] });
+    }
+  });
+  assert.equal(JSON.parse(geminiText).summary, 'ok');
+
+  // Anthropic wire protocol
+  const claudeText = await runPinoutLlm('plan', { apiKey: 'sk-ant-api03-1234567890abcdef' }, {
+    fetchImpl: async (url, init) => {
+      assert.equal(url, 'https://api.anthropic.com/v1/messages');
+      assert.equal(init.headers['x-api-key'], 'sk-ant-api03-1234567890abcdef');
+      return Response.json({ content: [{ type: 'text', text: '{"summary":"claude","parts":[],"directions":[],"wires":[]}' }] });
+    }
+  });
+  assert.equal(JSON.parse(claudeText).summary, 'claude');
+
+  // Custom OpenAI-compatible with 400 retry without response_format
+  let calls = 0;
+  const customText = await runPinoutLlm('plan', {
+    provider: 'custom',
+    baseUrl: 'https://llm.example.com/v1',
+    apiKey: 'secret-token-123456',
+    model: 'my-model'
+  }, {
+    fetchImpl: async (url, init) => {
+      calls++;
+      assert.equal(url, 'https://llm.example.com/v1/chat/completions');
+      const body = JSON.parse(init.body);
+      if (calls === 1) {
+        assert.deepEqual(body.response_format, { type: 'json_object' });
+        return Response.json({ error: { message: 'response_format unsupported' } }, { status: 400 });
+      }
+      assert.equal(body.response_format, undefined);
+      return Response.json({ choices: [{ message: { content: '{"summary":"custom","parts":[],"directions":[],"wires":[]}' } }] });
+    }
+  });
+  assert.equal(calls, 2);
+  assert.equal(JSON.parse(customText).summary, 'custom');
+});

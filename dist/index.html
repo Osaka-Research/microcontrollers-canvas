@@ -5,14 +5,14 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#18201a">
   <meta name="description" content="Discover microcontroller pinouts one block at a time.">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' https:; connect-src 'self'; object-src 'none'; base-uri 'self'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' https:; connect-src 'self' https:; object-src 'none'; base-uri 'self'">
   <title>Blockcraft Pinout Lab</title>
-  <link rel="stylesheet" href="game/pinout.css?v=19">
+  <link rel="stylesheet" href="game/pinout.css?v=21">
   <script defer src="component-registry.js"></script>
   <script defer src="model.js?v=15"></script>
   <script defer src="game/pinout-plan.js?v=15"></script>
   <script defer src="game/pinout-routing.js?v=15"></script>
-  <script defer src="game/pinout.js?v=20"></script>
+  <script defer src="game/pinout.js?v=22"></script>
 </head>
 <body>
   <header class="topbar">
@@ -70,32 +70,66 @@
       </div>
     </div>
     <footer class="dock">
-      <div class="dock-head">
-        <span id="hotbarHint">Click a component to draw its wires.</span>
-        <div class="dock-tools">
-          <input id="partSearch" type="search" placeholder="Find a part…" aria-label="Filter hotbar components" maxlength="120" hidden>
+      <form id="omniForm" class="omni-bar" data-mode="search" data-ai="idle" autocomplete="off">
+        <span class="omni-pins left" aria-hidden="true"><i class="p-pwr"></i><i class="p-sig"></i><i class="p-gnd"></i></span>
+        <div class="omni-core">
+          <span id="omniMode" class="omni-badge" data-mode="search">Search</span>
+          <input id="partSearch" type="text" inputmode="search" placeholder="Search parts, paste Adafruit/Pololu URL, or paste LLM API key…" aria-label="Search parts, submit missing part URL, or paste an LLM API key" maxlength="700" spellcheck="false" autocomplete="off">
+          <button id="omniAction" type="submit" class="omni-action" hidden>Go</button>
         </div>
-      </div>
+        <span class="omni-pins right" aria-hidden="true"><i class="p-pwr"></i><i class="p-sig"></i><i class="p-gnd"></i></span>
+      </form>
       <section id="supplierSearch" aria-label="Find a missing part" hidden>
         <p class="supplier-recommendation" role="status"><strong id="missingPart"></strong><span id="missingReason" hidden></span></p>
         <div class="supplier-links">
-          <a id="searchWeb" target="_blank" rel="noopener noreferrer">Search web ↗</a>
+          <a id="searchWeb" target="_blank" rel="noopener noreferrer">Web ↗</a>
           <a id="searchAdafruit" target="_blank" rel="noopener noreferrer">Adafruit ↗</a>
           <a id="searchPololu" target="_blank" rel="noopener noreferrer">Pololu ↗</a>
         </div>
-        <form id="submitProduct" hidden>
-          <input id="productUrl" type="url" placeholder="Paste Adafruit or Pololu product URL" aria-label="Supplier product URL" maxlength="700" required>
-          <button type="submit" id="submitScraper">Submit to scraper</button>
-        </form>
       </section>
       <nav id="hotbar" aria-label="Component hotbar"></nav>
     </footer>
   </main>
   <dialog aria-labelledby="aiTitle" id="settings">
     <div id="aiForm">
-      <div class="dialog-head"><h2 id="aiTitle">Codex bridge</h2><button id="closeSettings" type="button" aria-label="Close AI settings">×</button></div>
+      <div class="dialog-head"><h2 id="aiTitle">AI wiring provider</h2><button id="closeSettings" type="button" aria-label="Close AI settings">×</button></div>
       <p id="providerStatus" role="status">Checking the Canvas AI connection…</p>
-      <button id="connect" type="button">Check connection</button>
+      <form id="llmSettingsForm" class="llm-settings" autocomplete="off">
+        <label class="llm-field">
+          <span>Provider</span>
+          <select id="llmProvider" aria-label="LLM provider">
+            <option value="auto">Auto-detect from key</option>
+            <option value="openai">OpenAI</option>
+            <option value="anthropic">Anthropic (Claude)</option>
+            <option value="gemini">Google Gemini</option>
+            <option value="openrouter">OpenRouter</option>
+            <option value="groq">Groq</option>
+            <option value="xai">xAI (Grok)</option>
+            <option value="deepseek">DeepSeek</option>
+            <option value="mistral">Mistral</option>
+            <option value="together">Together</option>
+            <option value="fireworks">Fireworks</option>
+            <option value="custom">Custom OpenAI-compatible</option>
+          </select>
+        </label>
+        <label class="llm-field">
+          <span>API key (or paste directly in bottom bar)</span>
+          <input id="llmApiKey" type="password" placeholder="sk-..., sk-ant-..., AIza..., sk-or-..., gsk_..." autocomplete="off">
+        </label>
+        <label class="llm-field">
+          <span>Model (optional override)</span>
+          <input id="llmModel" type="text" placeholder="Default for provider" autocomplete="off">
+        </label>
+        <label class="llm-field" id="llmBaseUrlField" hidden>
+          <span>Base URL (OpenAI-compatible)</span>
+          <input id="llmBaseUrl" type="url" placeholder="https://api.example.com/v1" autocomplete="off">
+        </label>
+        <div class="llm-actions">
+          <button id="saveLlmKey" type="submit">Save key</button>
+          <button id="clearLlmKey" type="button" hidden>Clear key</button>
+          <button id="connect" type="button">Check local bridge</button>
+        </div>
+      </form>
     </div>
   </dialog>
 </body>

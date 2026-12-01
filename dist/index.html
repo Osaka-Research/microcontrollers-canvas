@@ -7,12 +7,13 @@
   <meta name="description" content="Discover microcontroller pinouts one block at a time.">
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' https:; connect-src 'self' https:; object-src 'none'; base-uri 'self'">
   <title>Blockcraft Pinout Lab</title>
-  <link rel="stylesheet" href="game/pinout.css?v=21">
+  <link rel="stylesheet" href="game/pinout.css?v=22">
   <script defer src="component-registry.js"></script>
   <script defer src="model.js?v=15"></script>
   <script defer src="game/pinout-plan.js?v=15"></script>
   <script defer src="game/pinout-routing.js?v=16"></script>
-  <script defer src="game/pinout.js?v=25"></script>
+  <script defer src="game/pinout-eda.js?v=1"></script>
+  <script defer src="game/pinout.js?v=26"></script>
 </head>
 <body>
   <header class="topbar">
@@ -45,6 +46,36 @@
       <details id="pinDetails" class="popover">
         <summary>Pins</summary>
         <div id="detail" class="popover-panel"><p>Click a block or pin to inspect it.</p></div>
+      </details>
+      <details id="edaPanel" class="popover">
+        <summary>EDA <span id="edaBadge" class="eda-badge" hidden></span></summary>
+        <div class="popover-panel eda-panel">
+          <div class="eda-section">
+            <div class="eda-heading">Routing view</div>
+            <div class="eda-row">
+              <div class="eda-seg" role="group" aria-label="Diagram view mode">
+                <button id="viewSchematic" type="button" class="active" aria-pressed="true">Schematic</button>
+                <button id="viewPcb" type="button" aria-pressed="false">2-Layer PCB</button>
+              </div>
+            </div>
+            <div class="eda-toggles">
+              <label class="eda-check"><input id="toggleNetLabels" type="checkbox" checked><span>Net labels</span></label>
+              <label class="eda-check"><input id="togglePowerFlags" type="checkbox"><span>Power/GND flags</span></label>
+            </div>
+          </div>
+          <div class="eda-section">
+            <div class="eda-heading">Floorplan &amp; export</div>
+            <div class="eda-actions">
+              <button id="cleanLayout" type="button">Clean layout</button>
+              <button id="exportBom" type="button">BOM (.csv)</button>
+              <button id="exportNetlist" type="button">KiCad (.net)</button>
+            </div>
+          </div>
+          <div class="eda-section">
+            <div class="eda-heading">ERC / DRC check <span id="ercSummary" class="erc-summary"></span></div>
+            <div id="ercList" class="erc-list"></div>
+          </div>
+        </div>
       </details>
       <button id="saveDiagram" type="button" disabled aria-label="Save diagram locally" title="Save diagram locally">Save</button>
       <button id="exportSvg" type="button" disabled aria-label="Export diagram as SVG" title="Export diagram as SVG">SVG</button>

@@ -9,6 +9,7 @@
   const model = RobotModel;
   const { makeNode, applyPlan } = window.BlockcraftPinout;
   const { pitch, clearance, planCrossings, crossingHeight, allocateTracks, createFreeRouter, computeSchematicTopology } = window.BlockcraftRouting;
+  const { extractNetlist, runErcDrc, buildBom, formatBomCsv, formatKiCadNetlist, computeOptimalFloorplan } = window.BlockcraftEDA;
   const gutterStyles = ['--wire-left', '--wire-middle', '--wire-right'];
   const hotbar = $('hotbar');
   const blocks = $('blocks');
@@ -106,6 +107,11 @@
   let canvasScale = 1;
   let renderedPaths = [];
   let renderedJunctions = [];
+  let renderedPowerFlags = [];
+  let renderedNetLabels = [];
+  let pcbLayerMode = false;
+  let showNetLabels = true;
+  let powerRailFlagsMode = false;
   let animFrame = 0;
   const wireAnimations = new WeakMap();
   const snakeBursts = new WeakMap();
@@ -751,6 +757,49 @@
       }
     }
     syncOmniBar();
+    renderErcPanel();
+  }
+
+  function renderErcPanel() {
+    const badge = $('edaBadge');
+    const summary = $('ercSummary');
+    const listEl = $('ercList');
+    if (!badge || !summary || !listEl || !project) return;
+    const erc = runErcDrc(project, registry, model);
+    const total = erc.errors + erc.warnings;
+    if (total === 0) {
+      badge.hidden = project.wires.length === 0;
+      badge.textContent = '✓';
+      badge.className = 'eda-badge';
+      summary.textContent = '0 errors · 0 warnings';
+      summary.className = 'erc-summary';
+      listEl.replaceChildren(element('div', project.wires.length ? 'All ERC / DRC checks passed.' : 'Wire components to run live ERC / DRC checks.', 'erc-ok'));
+    } else {
+      badge.hidden = false;
+      badge.textContent = String(total);
+      badge.className = 'eda-badge ' + (erc.errors ? 'err' : 'warn');
+      summary.textContent = `${erc.errors} err · ${erc.warnings} warn`;
+      summary.className = 'erc-summary ' + (erc.errors ? 'err' : 'warn');
+      const frag = document.createDocumentFragment();
+      for (const item of erc.items) {
+        const btn = element('button', '', 'erc-item' + (item.severity === 'error' ? ' error' : ''));
+        btn.type = 'button';
+        btn.append(element('strong', (item.severity === 'error' ? '✕ ' : '⚠ ') + item.title), element('span', item.detail));
+        btn.addEventListener('click', () => {
+          $('edaPanel').open = false;
+          if (item.nodeId && project.nodes.some(n => n.id === item.nodeId)) {
+            choose(item.nodeId, item.pinIndex, false);
+            $('pinDetails').open = true;
+          }
+        });
+        frag.append(btn);
+      }
+      listEl.replaceChildren(frag);
+    }
+    const hasNodes = Boolean(project.nodes?.length);
+    if ($('cleanLayout')) $('cleanLayout').disabled = mission !== workbench || project.nodes.length < 2;
+    if ($('exportBom')) $('exportBom').disabled = !hasNodes;
+    if ($('exportNetlist')) $('exportNetlist').disabled = !project.wires?.length;
   }
 
   function renderUseImage() {
@@ -1919,6 +1968,7 @@
     if (!event.target.closest('.popover')) {
       $('buildUses').open = false;
       $('pinDetails').open = false;
+      if ($('edaPanel')) $('edaPanel').open = false;
     }
     if (!event.target.closest('.block') && (event.pointerType === 'touch' || event.button === 0)) {
       wireTap = { id: event.pointerId, x: event.clientX, y: event.clientY, pointerType: event.pointerType, moved: false };
@@ -2159,7 +2209,7 @@
   }
 
   function drawJunctionDots() {
-    if (!renderedJunctions.length) return;
+    if (!renderedJunctions.length || pcbLayerMode) return;
     for (const dot of renderedJunctions) {
       pen.fillStyle = '#0f1711';
       pen.beginPath();
@@ -2170,6 +2220,137 @@
       pen.arc(dot.x, dot.y, 3.6, 0, Math.PI * 2);
       pen.fill();
     }
+  }
+
+  // 2-Layer PCB / Chip Metal-Layer rendering:
+  // Horizontal segments on Front Copper (F.Cu / Metal 1, red), vertical on Back Copper (B.Cu / Metal 2, blue),
+  // with plated gold vias at every 90-degree layer transition.
+  function strokePcbPath(pts, focused, dimmed, highlighted) {
+    if (pts.length < 2) return;
+    const fCu = '#ff6358';
+    const bCu = '#58a6ff';
+    const haloW = highlighted ? 7.2 : (focused && selectedPin !== undefined ? 6.5 : 5.5);
+    const traceW = highlighted ? 3.8 : (focused && selectedPin !== undefined ? 3.25 : 2.8);
+    const vias = [];
+    pen.globalAlpha = dimmed ? 0.3 : 1;
+    let prevOrient = null;
+    for (let i = 0; i < pts.length - 1; i++) {
+      const a = pts[i], b = pts[i + 1];
+      const dx = Math.abs(b[0] - a[0]), dy = Math.abs(b[1] - a[1]);
+      if (dx < 0.25 && dy < 0.25) continue;
+      const orient = dx >= dy ? 'h' : 'v';
+      if (prevOrient && prevOrient !== orient) vias.push(a);
+      prevOrient = orient;
+      const layerColor = orient === 'h' ? fCu : bCu;
+      pen.beginPath();
+      pen.moveTo(a[0], a[1]);
+      pen.lineTo(b[0], b[1]);
+      pen.strokeStyle = '#151e17';
+      pen.lineWidth = haloW;
+      pen.stroke();
+      pen.strokeStyle = layerColor;
+      pen.lineWidth = traceW;
+      pen.stroke();
+    }
+    for (const pt of vias) {
+      pen.fillStyle = '#0e1610';
+      pen.beginPath();
+      pen.arc(pt[0], pt[1], 5.3, 0, Math.PI * 2);
+      pen.fill();
+      pen.fillStyle = '#f2c762';
+      pen.beginPath();
+      pen.arc(pt[0], pt[1], 3.9, 0, Math.PI * 2);
+      pen.fill();
+      pen.fillStyle = '#141d16';
+      pen.beginPath();
+      pen.arc(pt[0], pt[1], 1.6, 0, Math.PI * 2);
+      pen.fill();
+    }
+    pen.globalAlpha = 1;
+  }
+
+  function drawPowerRailFlags() {
+    if (!renderedPowerFlags.length) return;
+    pen.save();
+    pen.font = '700 9.5px ui-monospace, Consolas, monospace';
+    pen.textBaseline = 'middle';
+    for (const flag of renderedPowerFlags) {
+      const dir = flag.side ? 1 : -1;
+      const stubX = flag.x + dir * 16;
+      pen.strokeStyle = '#151e17';
+      pen.lineWidth = 5;
+      pen.beginPath();
+      pen.moveTo(flag.x, flag.y);
+      pen.lineTo(stubX, flag.y);
+      pen.stroke();
+      pen.strokeStyle = flag.color;
+      pen.lineWidth = 2.4;
+      pen.beginPath();
+      pen.moveTo(flag.x, flag.y);
+      pen.lineTo(stubX, flag.y);
+      pen.stroke();
+
+      if (flag.role === 'ground') {
+        // IEEE earth/ground 3-bar symbol dropping from stub end.
+        const gx = stubX;
+        const gy = flag.y + 8;
+        pen.strokeStyle = flag.color;
+        pen.lineWidth = 2;
+        pen.beginPath();
+        pen.moveTo(gx, flag.y);
+        pen.lineTo(gx, gy);
+        pen.moveTo(gx - 7, gy);
+        pen.lineTo(gx + 7, gy);
+        pen.moveTo(gx - 4.5, gy + 3.5);
+        pen.lineTo(gx + 4.5, gy + 3.5);
+        pen.moveTo(gx - 2, gy + 7);
+        pen.lineTo(gx + 2, gy + 7);
+        pen.stroke();
+        pen.textAlign = dir > 0 ? 'left' : 'right';
+        pen.fillStyle = flag.color;
+        pen.fillText(flag.label, gx + dir * 9, flag.y);
+      } else {
+        // IEEE power rail T-bar symbol pointing upward.
+        const px = stubX;
+        const py = flag.y - 7;
+        pen.strokeStyle = flag.color;
+        pen.lineWidth = 2;
+        pen.beginPath();
+        pen.moveTo(px, flag.y);
+        pen.lineTo(px, py);
+        pen.moveTo(px - 6, py);
+        pen.lineTo(px + 6, py);
+        pen.stroke();
+        pen.textAlign = dir > 0 ? 'left' : 'right';
+        pen.fillStyle = flag.color;
+        pen.fillText(flag.label, px + dir * 8, py);
+      }
+    }
+    pen.restore();
+  }
+
+  function drawNetLabels() {
+    if (!showNetLabels || !renderedNetLabels.length) return;
+    pen.save();
+    pen.font = '700 9px ui-monospace, Consolas, monospace';
+    pen.textAlign = 'center';
+    pen.textBaseline = 'middle';
+    for (const lbl of renderedNetLabels) {
+      const w = Math.max(20, pen.measureText(lbl.text).width + 10);
+      const h = 14;
+      const x = lbl.x - w / 2;
+      const y = lbl.y - h / 2;
+      pen.fillStyle = '#0f1812eb';
+      pen.beginPath();
+      pen.roundRect ? pen.roundRect(x, y, w, h, 3) : pen.rect(x, y, w, h);
+      pen.fill();
+      pen.strokeStyle = lbl.color;
+      pen.lineWidth = 1;
+      pen.stroke();
+      pen.fillStyle = '#edf7e6';
+      pen.fillText(lbl.text, lbl.x, lbl.y + 0.5);
+    }
+    pen.restore();
   }
 
   function drawWireEndpointCaps(metrics, color) {
@@ -2362,7 +2543,7 @@
     if (!pen || !canvasLogicalWidth || !canvasLogicalHeight) return;
     pen.setTransform(canvasScale, 0, 0, canvasScale, 0, 0);
     pen.clearRect(0, 0, canvasLogicalWidth, canvasLogicalHeight);
-    if (!renderedPaths.length) {
+    if (!renderedPaths.length && !renderedPowerFlags.length) {
       if (wireDrag?.moved) drawWireDragPreview(now);
       return;
     }
@@ -2419,7 +2600,8 @@
           drawSnake(metrics, headDist, revealAnim.reverse, color, true, baseAlpha);
           continue;
         }
-        strokePath(metrics.points, color, focused, dimmed, highlighted, entry.hops);
+        if (pcbLayerMode) strokePcbPath(metrics.points, focused, dimmed, highlighted);
+        else strokePath(metrics.points, color, focused, dimmed, highlighted, entry.hops);
         if (highlighted) drawWireEndpointCaps(metrics, color);
         const pingElapsed = elapsed - duration;
         if (pingElapsed < 420) {
@@ -2428,7 +2610,8 @@
         }
         revealAnim.done = true;
       } else {
-        strokePath(metrics.points, color, focused, dimmed, highlighted, entry.hops);
+        if (pcbLayerMode) strokePcbPath(metrics.points, focused, dimmed, highlighted);
+        else strokePath(metrics.points, color, focused, dimmed, highlighted, entry.hops);
         if (highlighted) drawWireEndpointCaps(metrics, color);
       }
 
@@ -2469,41 +2652,84 @@
       }
     }
     drawJunctionDots();
+    drawPowerRailFlags();
+    drawNetLabels();
     if (wireDrag?.moved) drawWireDragPreview(now);
   }
 
-  function applySchematicTopology(list) {
+  function applySchematicTopology(list, endpointFn = null) {
+    renderedPowerFlags = [];
+    renderedNetLabels = [];
     if (!list.length) {
       renderedJunctions = [];
       return list;
     }
-    // Union-find electrical nets: wires sharing a pin or ground rail belong to one electrical net.
-    const parent = list.map((_, idx) => idx);
-    const find = x => (parent[x] === x ? x : (parent[x] = find(parent[x])));
-    const unite = (a, b) => { parent[find(a)] = find(b); };
-    const byPin = new Map();
-    let firstGround = -1;
-    list.forEach((entry, idx) => {
-      const w = entry.wire;
-      const role = model.wireRole(project, w);
-      if (role === 'ground') {
-        if (firstGround >= 0) unite(firstGround, idx);
-        else firstGround = idx;
+    const { wireNetMap } = extractNetlist(project, registry, model);
+    const wireIndexByRef = new Map((project.wires || []).map((w, idx) => [w, idx]));
+    const visibleList = [];
+    const seenFlags = new Set();
+
+    for (const entry of list) {
+      const wIdx = wireIndexByRef.get(entry.wire);
+      const net = wIdx !== undefined ? wireNetMap.get(wIdx) : null;
+      entry.net = net;
+      const role = model.wireRole(project, entry.wire);
+      if (powerRailFlagsMode && (role === 'ground' || role === 'power') && endpointFn) {
+        const fromPad = pads.get(entry.wire.from)?.[entry.wire.pin];
+        const toPad = pads.get(entry.wire.to)?.[entry.wire.toPin ?? 0];
+        const label = net?.name || (role === 'ground' ? 'GND' : '+V');
+        for (const [nodeId, pinIdx, pad] of [[entry.wire.from, entry.wire.pin, fromPad], [entry.wire.to, entry.wire.toPin ?? 0, toPad]]) {
+          const fKey = `${nodeId}:${pinIdx}`;
+          if (!pad || seenFlags.has(fKey)) continue;
+          seenFlags.add(fKey);
+          const ep = endpointFn(pad);
+          renderedPowerFlags.push({ x: ep.x, y: ep.y, side: ep.side, label, role, color: entry.color });
+        }
+        continue;
       }
-      for (const pinKey of [`${w.from}:${w.pin}`, `${w.to}:${w.toPin ?? 0}`]) {
-        if (byPin.has(pinKey)) unite(byPin.get(pinKey), idx);
-        else byPin.set(pinKey, idx);
-      }
-    });
-    const topoInput = list.map((entry, idx) => ({
+      visibleList.push(entry);
+    }
+
+    if (!visibleList.length) {
+      renderedJunctions = [];
+      return visibleList;
+    }
+
+    const topoInput = visibleList.map((entry, idx) => ({
       points: entry.metrics.points,
-      netId: find(idx),
+      netId: entry.net?.id ?? ('u' + idx),
       color: wireCustomColors.get(entry.wire) || entry.color
     }));
     const { hopsByWire, junctions } = computeSchematicTopology(topoInput);
-    list.forEach((entry, idx) => { entry.hops = hopsByWire[idx]; });
+    visibleList.forEach((entry, idx) => { entry.hops = hopsByWire[idx]; });
     renderedJunctions = junctions;
-    return list;
+
+    // Place non-overlapping net labels along each wire's longest clear straight segment.
+    const placedLabels = [];
+    for (const entry of visibleList) {
+      const text = entry.net?.name;
+      if (!text) continue;
+      const pts = entry.metrics.points;
+      let best = null;
+      for (let i = 0; i < pts.length - 1; i++) {
+        const a = pts[i], b = pts[i + 1];
+        const len = Math.hypot(b[0] - a[0], b[1] - a[1]);
+        if (len < 42) continue;
+        // Prefer horizontal segments away from crossing hops.
+        const isHoriz = Math.abs(a[1] - b[1]) < 1;
+        const score = len + (isHoriz ? 18 : 0);
+        if (!best || score > best.score) {
+          best = { score, x: (a[0] + b[0]) / 2, y: (a[1] + b[1]) / 2 };
+        }
+      }
+      if (!best) continue;
+      const collides = placedLabels.some(p => Math.abs(p.x - best.x) < 38 && Math.abs(p.y - best.y) < 16);
+      if (collides) continue;
+      const color = wireCustomColors.get(entry.wire) || entry.color;
+      placedLabels.push({ x: best.x, y: best.y, text, color });
+    }
+    renderedNetLabels = placedLabels;
+    return visibleList;
   }
 
   function recordWire(list, wire, rawPoints, index) {
@@ -2565,6 +2791,8 @@
     if (!routes.length) {
       renderedPaths = [];
       renderedJunctions = [];
+      renderedPowerFlags = [];
+      renderedNetLabels = [];
       if (wireDrag?.moved) {
         paintWires(performance.now());
         ensureAnimLoop();
@@ -2590,7 +2818,7 @@
       };
     }
     if (mission === workbench || positions.size) {
-      renderedPaths = applySchematicTopology(buildMovedWires(rect, width, height, endpoint));
+      renderedPaths = applySchematicTopology(buildMovedWires(rect, width, height, endpoint), endpoint);
       paintWires(performance.now());
       ensureAnimLoop();
       return;
@@ -2652,7 +2880,7 @@
         [to.elbow + (to.side ? 5 : -5), to.branchY], [to.elbow, to.y], [to.x, to.y]
       ], index);
     });
-    renderedPaths = applySchematicTopology(list);
+    renderedPaths = applySchematicTopology(list, endpoint);
     paintWires(performance.now());
     ensureAnimLoop();
   }
@@ -3402,31 +3630,101 @@
       : renderedPaths;
     const wireParts = [];
     for (const entry of orderedWires) {
-      const d = svgRoundedPath(entry.metrics.points, entry.hops);
-      if (!d) continue;
+      const pts = entry.metrics.points;
       const customColor = wireCustomColors.get(entry.wire);
       const color = customColor || entry.color;
       const highlighted = Boolean(customColor);
       const label = wireRouteLabel(entry.wire);
-      const start = entry.metrics.points[0];
-      const end = entry.metrics.points[entry.metrics.points.length - 1];
-      wireParts.push(
-        `<g class="wire"><title>${escapeXml(label)}</title>` +
-        `<path d="${d}" fill="none" stroke="#151e17" stroke-width="${highlighted ? 7.2 : 5.5}" stroke-linecap="round" stroke-linejoin="round"/>` +
-        `<path d="${d}" fill="none" stroke="${escapeXml(color)}" stroke-width="${highlighted ? 3.8 : 2.75}" stroke-linecap="round" stroke-linejoin="round"/>` +
-        (highlighted && start && end
-          ? `<circle cx="${f(start[0])}" cy="${f(start[1])}" r="4.5" fill="${escapeXml(color)}" stroke="#0e1610" stroke-width="1.5"/>` +
-            `<circle cx="${f(end[0])}" cy="${f(end[1])}" r="4.5" fill="${escapeXml(color)}" stroke="#0e1610" stroke-width="1.5"/>`
-          : '') +
-        `</g>`
-      );
+      const start = pts[0];
+      const end = pts[pts.length - 1];
+      if (pcbLayerMode) {
+        const segs = [];
+        const vias = [];
+        let prevOrient = null;
+        for (let i = 0; i < pts.length - 1; i++) {
+          const a = pts[i], b = pts[i + 1];
+          const dx = Math.abs(b[0] - a[0]), dy = Math.abs(b[1] - a[1]);
+          if (dx < 0.25 && dy < 0.25) continue;
+          const orient = dx >= dy ? 'h' : 'v';
+          if (prevOrient && prevOrient !== orient) vias.push(a);
+          prevOrient = orient;
+          const layerColor = orient === 'h' ? '#ff6358' : '#58a6ff';
+          const line = `M ${f(a[0])} ${f(a[1])} L ${f(b[0])} ${f(b[1])}`;
+          segs.push(
+            `<path d="${line}" fill="none" stroke="#151e17" stroke-width="${highlighted ? 7.2 : 5.5}" stroke-linecap="round"/>` +
+            `<path d="${line}" fill="none" stroke="${layerColor}" stroke-width="${highlighted ? 3.8 : 2.8}" stroke-linecap="round"/>`
+          );
+        }
+        for (const pt of vias) {
+          segs.push(
+            `<circle cx="${f(pt[0])}" cy="${f(pt[1])}" r="3.9" fill="#f2c762" stroke="#0e1610" stroke-width="1.4"/>` +
+            `<circle cx="${f(pt[0])}" cy="${f(pt[1])}" r="1.5" fill="#141d16"/>`
+          );
+        }
+        wireParts.push(`<g class="wire"><title>${escapeXml(label)}</title>${segs.join('')}</g>`);
+      } else {
+        const d = svgRoundedPath(pts, entry.hops);
+        if (!d) continue;
+        wireParts.push(
+          `<g class="wire"><title>${escapeXml(label)}</title>` +
+          `<path d="${d}" fill="none" stroke="#151e17" stroke-width="${highlighted ? 7.2 : 5.5}" stroke-linecap="round" stroke-linejoin="round"/>` +
+          `<path d="${d}" fill="none" stroke="${escapeXml(color)}" stroke-width="${highlighted ? 3.8 : 2.75}" stroke-linecap="round" stroke-linejoin="round"/>` +
+          (highlighted && start && end
+            ? `<circle cx="${f(start[0])}" cy="${f(start[1])}" r="4.5" fill="${escapeXml(color)}" stroke="#0e1610" stroke-width="1.5"/>` +
+              `<circle cx="${f(end[0])}" cy="${f(end[1])}" r="4.5" fill="${escapeXml(color)}" stroke="#0e1610" stroke-width="1.5"/>`
+            : '') +
+          `</g>`
+        );
+      }
     }
-    for (const dot of renderedJunctions) {
-      wireParts.push(`<circle cx="${f(dot.x)}" cy="${f(dot.y)}" r="3.6" fill="${escapeXml(dot.color)}" stroke="#0f1711" stroke-width="1.6"/>`);
+    if (!pcbLayerMode) {
+      for (const dot of renderedJunctions) {
+        wireParts.push(`<circle cx="${f(dot.x)}" cy="${f(dot.y)}" r="3.6" fill="${escapeXml(dot.color)}" stroke="#0f1711" stroke-width="1.6"/>`);
+      }
+    }
+    for (const flag of renderedPowerFlags) {
+      const dir = flag.side ? 1 : -1;
+      const sx = flag.x + dir * 16;
+      const anchor = dir > 0 ? 'start' : 'end';
+      if (flag.role === 'ground') {
+        const gy = flag.y + 8;
+        wireParts.push(
+          `<g class="power-flag">` +
+          `<path d="M ${f(flag.x)} ${f(flag.y)} L ${f(sx)} ${f(flag.y)} L ${f(sx)} ${f(gy)} M ${f(sx - 7)} ${f(gy)} L ${f(sx + 7)} ${f(gy)} M ${f(sx - 4.5)} ${f(gy + 3.5)} L ${f(sx + 4.5)} ${f(gy + 3.5)} M ${f(sx - 2)} ${f(gy + 7)} L ${f(sx + 2)} ${f(gy + 7)}" fill="none" stroke="${escapeXml(flag.color)}" stroke-width="2" stroke-linecap="round"/>` +
+          `<text x="${f(sx + dir * 9)}" y="${f(flag.y + 3)}" text-anchor="${anchor}" fill="${escapeXml(flag.color)}" font-family="ui-monospace, Consolas, monospace" font-size="9.5" font-weight="700">${escapeXml(flag.label)}</text>` +
+          `</g>`
+        );
+      } else {
+        const py = flag.y - 7;
+        wireParts.push(
+          `<g class="power-flag">` +
+          `<path d="M ${f(flag.x)} ${f(flag.y)} L ${f(sx)} ${f(flag.y)} L ${f(sx)} ${f(py)} M ${f(sx - 6)} ${f(py)} L ${f(sx + 6)} ${f(py)}" fill="none" stroke="${escapeXml(flag.color)}" stroke-width="2" stroke-linecap="round"/>` +
+          `<text x="${f(sx + dir * 8)}" y="${f(py + 3)}" text-anchor="${anchor}" fill="${escapeXml(flag.color)}" font-family="ui-monospace, Consolas, monospace" font-size="9.5" font-weight="700">${escapeXml(flag.label)}</text>` +
+          `</g>`
+        );
+      }
+    }
+    if (showNetLabels) {
+      for (const lbl of renderedNetLabels) {
+        const w = Math.max(22, lbl.text.length * 6.2 + 10);
+        wireParts.push(
+          `<g class="net-label">` +
+          `<rect x="${f(lbl.x - w / 2)}" y="${f(lbl.y - 7)}" width="${f(w)}" height="14" rx="3" fill="#0f1812" fill-opacity="0.92" stroke="${escapeXml(lbl.color)}" stroke-width="1"/>` +
+          `<text x="${f(lbl.x)}" y="${f(lbl.y + 3)}" text-anchor="middle" fill="#edf7e6" font-family="ui-monospace, Consolas, monospace" font-size="9" font-weight="700">${escapeXml(lbl.text)}</text>` +
+          `</g>`
+        );
+      }
     }
 
     const legendY = vy + 24;
     const legendX = vx + vw - 22;
+    const legendMarkup = pcbLayerMode
+      ? `<circle cx="${legendX - 220}" cy="${legendY - 4}" r="4" fill="#ff6358"/><text x="${legendX - 212}" y="${legendY}">F.Cu (Horiz)</text>` +
+        `<circle cx="${legendX - 122}" cy="${legendY - 4}" r="4" fill="#58a6ff"/><text x="${legendX - 114}" y="${legendY}">B.Cu (Vert)</text>` +
+        `<circle cx="${legendX - 36}" cy="${legendY - 4}" r="4" fill="#f2c762" stroke="#0e1610" stroke-width="1.2"/><text x="${legendX - 28}" y="${legendY}">Via</text>`
+      : `<circle cx="${legendX - 188}" cy="${legendY - 4}" r="4" fill="${wireColors.signal}"/><text x="${legendX - 180}" y="${legendY}">Signal</text>` +
+        `<circle cx="${legendX - 118}" cy="${legendY - 4}" r="4" fill="${wireColors.power}"/><text x="${legendX - 110}" y="${legendY}">Power</text>` +
+        `<circle cx="${legendX - 54}" cy="${legendY - 4}" r="4" fill="${wireColors.ground}"/><text x="${legendX - 46}" y="${legendY}">Ground</text>`;
     return [
       `<?xml version="1.0" encoding="UTF-8"?>`,
       `<svg xmlns="http://www.w3.org/2000/svg" width="${vw}" height="${vh}" viewBox="${vx} ${vy} ${vw} ${vh}">`,
@@ -3440,14 +3738,27 @@
       `<rect x="${vx}" y="${vy}" width="${vw}" height="${vh}" fill="url(#pinout-grid)"/>`,
       `<text x="${vx + 22}" y="${legendY}" fill="#edf4e8" font-family="system-ui, -apple-system, sans-serif" font-size="15" font-weight="700">${escapeXml(title)}</text>`,
       `<g font-family="ui-monospace, Consolas, monospace" font-size="11" fill="#b0c3ad">`,
-      `<circle cx="${legendX - 188}" cy="${legendY - 4}" r="4" fill="${wireColors.signal}"/><text x="${legendX - 180}" y="${legendY}">Signal</text>`,
-      `<circle cx="${legendX - 118}" cy="${legendY - 4}" r="4" fill="${wireColors.power}"/><text x="${legendX - 110}" y="${legendY}">Power</text>`,
-      `<circle cx="${legendX - 54}" cy="${legendY - 4}" r="4" fill="${wireColors.ground}"/><text x="${legendX - 46}" y="${legendY}">Ground</text>`,
+      legendMarkup,
       `</g>`,
       `<g id="blocks">${cardParts.join('')}</g>`,
       `<g id="wires">${wireParts.join('')}</g>`,
       `</svg>`
     ].join('\n');
+  }
+
+  function downloadTextFile(filename, content, mime) {
+    const url = URL.createObjectURL(new Blob([content], { type: mime }));
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = filename;
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  function exportSlug() {
+    return defaultDiagramName().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'pinout-diagram';
   }
 
   function exportDiagramSvg() {
@@ -3457,18 +3768,55 @@
       updateStatus();
       return;
     }
-    const slug = defaultDiagramName().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'pinout-diagram';
-    const filename = slug + '.svg';
-    const url = URL.createObjectURL(new Blob([svg], { type: 'image/svg+xml;charset=utf-8' }));
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = filename;
-    document.body.append(link);
-    link.click();
-    link.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    const filename = exportSlug() + (pcbLayerMode ? '-pcb.svg' : '.svg');
+    downloadTextFile(filename, svg, 'image/svg+xml;charset=utf-8');
     message = 'Exported SVG · ' + filename;
     updateStatus();
+  }
+
+  function exportBomCsv() {
+    if (!project?.nodes?.length) return;
+    const bom = buildBom(project, registry);
+    const filename = exportSlug() + '-bom.csv';
+    downloadTextFile(filename, formatBomCsv(bom), 'text/csv;charset=utf-8');
+    message = `Exported BOM (${bom.length} line items) · ${filename}`;
+    updateStatus();
+  }
+
+  function exportKiCadNetlist() {
+    if (!project?.wires?.length) {
+      message = 'Wire at least one connection before exporting a netlist.';
+      updateStatus();
+      return;
+    }
+    const filename = exportSlug() + '.net';
+    downloadTextFile(filename, formatKiCadNetlist(project, registry, model), 'text/plain;charset=utf-8');
+    message = 'Exported KiCad netlist · ' + filename;
+    updateStatus();
+  }
+
+  function applyCleanLayout() {
+    if (mission !== workbench || !project?.nodes || project.nodes.length < 2) return;
+    const { banks, order } = computeOptimalFloorplan(project, registry, model);
+    const byId = new Map(project.nodes.map(n => [n.id, n]));
+    project.nodes = order.map(id => byId.get(id)).filter(Boolean);
+    assignedBanks.clear();
+    for (const [id, bank] of banks.entries()) assignedBanks.set(id, bank);
+    positions.clear();
+    for (const card of cards.values()) {
+      transforms.delete(card);
+      card.style.transform = '';
+      card.classList.remove('moved');
+    }
+    // Re-order cards cleanly in their banks to match optimal vertical pin alignment.
+    for (const bankEl of bankEls) bankEl.replaceChildren();
+    cardRecords.clear();
+    cards.clear();
+    pads.clear();
+    pinControls.clear();
+    message = 'Floorplan optimized · minimized wire length & crossings';
+    updateView();
+    scheduleAutosave();
   }
 
   function applyDiagramSnapshot(snapshot) {
@@ -4041,6 +4389,7 @@
   $('buildUses').addEventListener('toggle', () => {
     if ($('buildUses').open) {
       $('pinDetails').open = false;
+      if ($('edaPanel')) $('edaPanel').open = false;
       closeMissionMenu();
     }
     renderUseImage();
@@ -4048,8 +4397,53 @@
   $('pinDetails').addEventListener('toggle', () => {
     if ($('pinDetails').open) {
       $('buildUses').open = false;
+      if ($('edaPanel')) $('edaPanel').open = false;
       closeMissionMenu();
     }
+  });
+  $('edaPanel')?.addEventListener('toggle', () => {
+    if ($('edaPanel').open) {
+      $('buildUses').open = false;
+      $('pinDetails').open = false;
+      closeMissionMenu();
+      renderErcPanel();
+    }
+  });
+  function syncEdaViewButtons() {
+    $('viewSchematic')?.classList.toggle('active', !pcbLayerMode);
+    $('viewSchematic')?.setAttribute('aria-pressed', String(!pcbLayerMode));
+    $('viewPcb')?.classList.toggle('active', pcbLayerMode);
+    $('viewPcb')?.setAttribute('aria-pressed', String(pcbLayerMode));
+  }
+  $('viewSchematic')?.addEventListener('click', () => {
+    pcbLayerMode = false;
+    syncEdaViewButtons();
+    scheduleDraw();
+  });
+  $('viewPcb')?.addEventListener('click', () => {
+    pcbLayerMode = true;
+    syncEdaViewButtons();
+    scheduleDraw();
+  });
+  $('toggleNetLabels')?.addEventListener('change', event => {
+    showNetLabels = Boolean(event.target.checked);
+    paintWires(performance.now());
+  });
+  $('togglePowerFlags')?.addEventListener('change', event => {
+    powerRailFlagsMode = Boolean(event.target.checked);
+    scheduleDraw();
+  });
+  $('cleanLayout')?.addEventListener('click', () => {
+    if ($('edaPanel')) $('edaPanel').open = false;
+    applyCleanLayout();
+  });
+  $('exportBom')?.addEventListener('click', () => {
+    if ($('edaPanel')) $('edaPanel').open = false;
+    exportBomCsv();
+  });
+  $('exportNetlist')?.addEventListener('click', () => {
+    if ($('edaPanel')) $('edaPanel').open = false;
+    exportKiCadNetlist();
   });
   $('useImage').addEventListener('error', event => {
     const url = event.currentTarget.getAttribute('src');

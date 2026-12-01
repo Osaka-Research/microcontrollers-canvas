@@ -7,13 +7,13 @@
   <meta name="description" content="Discover microcontroller pinouts one block at a time.">
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' https:; connect-src 'self' https:; object-src 'none'; base-uri 'self'">
   <title>Blockcraft Pinout Lab</title>
-  <link rel="stylesheet" href="game/pinout.css?v=23">
+  <link rel="stylesheet" href="game/pinout.css?v=26">
   <script defer src="component-registry.js"></script>
   <script defer src="model.js?v=15"></script>
   <script defer src="game/pinout-plan.js?v=15"></script>
   <script defer src="game/pinout-routing.js?v=16"></script>
-  <script defer src="game/pinout-eda.js?v=1"></script>
-  <script defer src="game/pinout.js?v=26"></script>
+  <script defer src="game/pinout-eda.js?v=2"></script>
+  <script defer src="game/pinout.js?v=29"></script>
 </head>
 <body>
   <header class="topbar">
@@ -78,6 +78,7 @@
         </div>
       </details>
       <button id="saveDiagram" type="button" disabled aria-label="Save diagram locally" title="Save diagram locally">Save</button>
+      <button id="shareDiagram" type="button" disabled aria-label="Copy shareable project link" title="Copy shareable project link">Share</button>
       <button id="exportSvg" type="button" disabled aria-label="Export diagram as SVG" title="Export diagram as SVG">SVG</button>
       <button id="reset" type="button" disabled aria-label="Reset circuit" title="Reset circuit">↺</button>
       <button id="aiSettings" type="button" title="AI settings">AI</button>
@@ -105,7 +106,7 @@
         <span class="omni-pins left" aria-hidden="true"><i class="p-pwr"></i><i class="p-sig"></i><i class="p-gnd"></i></span>
         <div class="omni-core">
           <span id="omniMode" class="omni-badge" data-mode="search">Search</span>
-          <input id="partSearch" type="text" inputmode="search" placeholder="Search parts, paste Adafruit/Pololu URL, or paste LLM API key…" aria-label="Search parts, submit missing part URL, or paste an LLM API key" maxlength="700" spellcheck="false" autocomplete="off">
+          <input id="partSearch" type="text" inputmode="search" placeholder="Search parts, URL, or API key…" aria-label="Search parts, submit missing part URL, or paste an LLM API key" maxlength="700" spellcheck="false" autocomplete="off">
           <button id="omniAction" type="submit" class="omni-action" hidden>Go</button>
         </div>
         <span class="omni-pins right" aria-hidden="true"><i class="p-pwr"></i><i class="p-sig"></i><i class="p-gnd"></i></span>
@@ -163,5 +164,19 @@
       </form>
     </div>
   </dialog>
+  <section id="shareSvgView" class="share-svg-view" aria-label="Shared circuit diagram SVG" hidden>
+    <header class="share-svg-head">
+      <div class="share-svg-title">
+        <strong id="shareSvgName">Circuit Diagram</strong>
+        <span id="shareSvgMeta"></span>
+      </div>
+      <div class="share-svg-actions">
+        <button id="shareSvgDownload" type="button">Download SVG</button>
+        <button id="shareSvgCopy" type="button">Copy link</button>
+        <button id="shareSvgEdit" type="button" class="primary">Edit circuit</button>
+      </div>
+    </header>
+    <div id="shareSvgStage" class="share-svg-stage"></div>
+  </section>
 </body>
 </html>

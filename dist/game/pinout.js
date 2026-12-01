@@ -9,7 +9,7 @@
   const model = RobotModel;
   const { makeNode, applyPlan } = window.BlockcraftPinout;
   const { pitch, clearance, planCrossings, crossingHeight, allocateTracks, createFreeRouter, computeSchematicTopology } = window.BlockcraftRouting;
-  const { extractNetlist, runErcDrc, buildBom, formatBomCsv, formatKiCadNetlist, computeOptimalFloorplan } = window.BlockcraftEDA;
+  const { extractNetlist, runErcDrc, buildBom, formatBomCsv, formatKiCadNetlist, computeOptimalFloorplan, isValidProjectId, generateProjectId, encodeSharePayload, decodeSharePayload } = window.BlockcraftEDA;
   const gutterStyles = ['--wire-left', '--wire-middle', '--wire-right'];
   const hotbar = $('hotbar');
   const blocks = $('blocks');
@@ -30,6 +30,7 @@
   let missions = new Map();
   let savedDiagrams = new Map();
   let initialAutosave = null;
+  let currentProjectId = '';
   let autosaveTimer = 0;
   const AUTOSAVE_KEY = 'mcc-blockcraft-pinout-autosave-v1';
   const SAVED_LIST_KEY = 'mcc-blockcraft-pinout-saved-v1';
@@ -3360,6 +3361,11 @@
     return `${wire.from}:${wire.pin}->${wire.to}:${wire.toPin ?? 0}`;
   }
 
+  function ensureProjectId() {
+    if (!isValidProjectId(currentProjectId)) currentProjectId = generateProjectId();
+    return currentProjectId;
+  }
+
   function serializeDiagram(name = 'Blockcraft diagram') {
     const posObj = {};
     for (const [id, pt] of positions) posObj[id] = { x: Math.round(pt.x), y: Math.round(pt.y) };
@@ -3370,6 +3376,7 @@
     const colorObj = {};
     for (const [wire, color] of wireCustomColors) colorObj[wireKey(wire)] = color;
     return {
+      projectId: ensureProjectId(),
       name,
       savedAt: new Date().toISOString(),
       sequence,
@@ -3819,7 +3826,135 @@
     scheduleAutosave();
   }
 
+  let activeShareSvg = '';
+
+  function hideSharedSvgView(clearParam = true) {
+    const overlay = $('shareSvgView');
+    if (overlay) overlay.hidden = true;
+    if (clearParam) {
+      try {
+        const u = new URL(location.href);
+        if (u.searchParams.has('view') || u.searchParams.has('svg')) {
+          u.searchParams.delete('view');
+          u.searchParams.delete('svg');
+          history.replaceState(null, '', u.href);
+        }
+      } catch {}
+    }
+  }
+
+  function openSharedSvgView(sharedSnap) {
+    const overlay = $('shareSvgView');
+    const stage = $('shareSvgStage');
+    if (!overlay || !stage) return;
+    // Wait two frames so layout and orthogonal wire routing finish before capturing SVG.
+    requestAnimationFrame(() => {
+      drawWires(true);
+      requestAnimationFrame(() => {
+        const svgText = buildDiagramSvg();
+        if (!svgText) return;
+        activeShareSvg = svgText;
+        const parsed = new DOMParser().parseFromString(svgText, 'image/svg+xml');
+        const svgEl = parsed.documentElement;
+        if (!svgEl || svgEl.tagName.toLowerCase() !== 'svg') return;
+        stage.replaceChildren(document.importNode(svgEl, true));
+        if ($('shareSvgName')) $('shareSvgName').textContent = sharedSnap?.name || defaultDiagramName();
+        if ($('shareSvgMeta')) $('shareSvgMeta').textContent = 'ID ' + (sharedSnap?.projectId || ensureProjectId()) + ' · SVG';
+        overlay.hidden = false;
+      });
+    });
+  }
+
+  async function shareCurrentDiagram() {
+    if (!project?.nodes?.length) return;
+    const projectId = ensureProjectId();
+    const title = defaultDiagramName();
+    const snapshot = serializeDiagram(title);
+    try {
+      drawWires(true);
+      const svg = buildDiagramSvg();
+      const { token } = await encodeSharePayload(snapshot);
+      if (local) {
+        void fetch('/api/pinout/share', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ ...snapshot, svg })
+        }).catch(() => {});
+      }
+      const shareUrl = new URL(location.href);
+      shareUrl.searchParams.set('p', projectId);
+      shareUrl.searchParams.set('view', 'svg');
+      shareUrl.hash = 's=' + token;
+      const href = shareUrl.href;
+      try { history.replaceState(null, '', href); } catch {}
+
+      let copied = false;
+      try {
+        if (navigator.clipboard?.writeText) {
+          await navigator.clipboard.writeText(href);
+          copied = true;
+        }
+      } catch {}
+
+      const isTouch = window.matchMedia?.('(pointer: coarse)')?.matches;
+      if (isTouch && navigator.share) {
+        try {
+          await navigator.share({ title: title + ' · Circuit Diagram SVG', url: href });
+          message = 'Shared SVG diagram · ID ' + projectId;
+          updateStatus();
+          return;
+        } catch (err) {
+          if (err?.name === 'AbortError' && copied) {
+            message = 'Share SVG link copied · ID ' + projectId;
+            updateStatus();
+            return;
+          }
+        }
+      }
+
+      if (copied) {
+        message = 'Share SVG link copied · ID ' + projectId;
+      } else {
+        window.prompt('Shareable SVG diagram link (ID ' + projectId + '):', href);
+        message = 'Share SVG link ready · ID ' + projectId;
+      }
+      updateStatus();
+    } catch (error) {
+      message = 'Could not create share link: ' + error.message;
+      updateStatus();
+    }
+  }
+
+  async function resolveSharedFromUrl() {
+    const params = new URLSearchParams(location.search);
+    const urlId = params.get('p') || '';
+    const hashMatch = /^#s=(.+)$/.exec(location.hash);
+    if (hashMatch) {
+      try {
+        const decoded = await decodeSharePayload(decodeURIComponent(hashMatch[1]), registry, makeNode);
+        if (isValidProjectId(urlId)) decoded.projectId = urlId;
+        if (validSnapshot(decoded)) return decoded;
+      } catch (err) {
+        message = 'Shared link could not be loaded: ' + err.message;
+      }
+    }
+    if (isValidProjectId(urlId)) {
+      for (const item of savedDiagrams.values()) {
+        if ((item.projectId === urlId || item.id === urlId) && validSnapshot(item)) return item;
+      }
+      if (local) {
+        try {
+          const res = await getJSON('/api/pinout/share/' + urlId, timeout(5000));
+          if (res?.diagram && validSnapshot(res.diagram)) return res.diagram;
+        } catch {
+          message = 'Shared project ' + urlId + ' was not found.';
+        }
+      }
+    }
+    return null;
+  }
+
   function applyDiagramSnapshot(snapshot) {
+    currentProjectId = isValidProjectId(snapshot.projectId) ? snapshot.projectId : generateProjectId();
     project = structuredClone(snapshot.project);
     sequence = Math.max(Number(snapshot.sequence) || 0, project.nodes.length);
     for (const [id, bank] of Object.entries(snapshot.assignedBanks || {})) {
@@ -4061,8 +4196,8 @@
     $('pinDetails').open = false;
     $('partSearch').value = '';
     $('partSearch').placeholder = targetMission === workbench
-      ? 'Search parts, paste Adafruit/Pololu URL, or paste LLM API key…'
-      : 'Paste an LLM API key, or switch to My Workbench to search parts…';
+      ? 'Search parts, URL, or API key…'
+      : 'Paste LLM API key, or open My Workbench…';
     syncOmniBar();
     gutterMinimums.fill(0);
     for (const style of gutterStyles) surface.style.removeProperty(style);
@@ -4074,7 +4209,20 @@
     } else if (targetMission === workbench && !reset && restoreCandidate && validSnapshot(restoreCandidate)) {
       applyDiagramSnapshot(restoreCandidate);
     } else {
-      if (reset && targetMission === workbench) clearAutosave();
+      if (reset && targetMission === workbench) {
+        clearAutosave();
+        currentProjectId = generateProjectId();
+        try {
+          const cleanUrl = new URL(location.href);
+          if (cleanUrl.searchParams.has('p') || cleanUrl.hash.startsWith('#s=')) {
+            cleanUrl.searchParams.delete('p');
+            cleanUrl.hash = '';
+            history.replaceState(null, '', cleanUrl.href);
+          }
+        } catch {}
+      } else if (!isValidProjectId(currentProjectId)) {
+        currentProjectId = generateProjectId();
+      }
       project = targetMission === workbench
         ? createWorkbenchProject()
         : structuredClone(missions.get(targetMission).project);
@@ -4090,6 +4238,7 @@
     centerView(false);
     $('reset').disabled = false;
     $('saveDiagram').disabled = false;
+    if ($('shareDiagram')) $('shareDiagram').disabled = false;
     $('exportSvg').disabled = false;
     if (savedRecord) scheduleAutosave();
   }
@@ -4374,8 +4523,18 @@
       loadDemos();
       void checkBridge();
     }
+    const sharedSnap = await resolveSharedFromUrl();
     const startId = workbench;
-    chooseMission(startId, { snapshot: startId === workbench ? initialAutosave : null });
+    const params = new URLSearchParams(location.search);
+    const wantsSvgView = params.get('view') === 'svg' || params.get('svg') === '1';
+    if (sharedSnap) {
+      chooseMission(startId, { snapshot: sharedSnap });
+      message = `Opened shared project · ${sharedSnap.name || 'Circuit'} (${sharedSnap.projectId || ensureProjectId()})`;
+      updateStatus();
+      if (wantsSvgView) openSharedSvgView(sharedSnap);
+    } else {
+      chooseMission(startId, { snapshot: startId === workbench ? initialAutosave : null });
+    }
   }
 
   $('mission').addEventListener('click', event => {
@@ -4453,7 +4612,36 @@
   });
   $('generateUseImage').addEventListener('click', () => void requestUseImage());
   $('saveDiagram').addEventListener('click', () => void saveNamedDiagram());
+  $('shareDiagram')?.addEventListener('click', () => void shareCurrentDiagram());
+  $('shareSvgEdit')?.addEventListener('click', () => hideSharedSvgView(true));
+  $('shareSvgDownload')?.addEventListener('click', () => {
+    const svg = activeShareSvg || buildDiagramSvg();
+    if (!svg) return;
+    downloadTextFile(exportSlug() + '.svg', svg, 'image/svg+xml;charset=utf-8');
+  });
+  $('shareSvgCopy')?.addEventListener('click', async () => {
+    try {
+      await navigator.clipboard?.writeText(location.href);
+      if ($('shareSvgCopy')) {
+        $('shareSvgCopy').textContent = 'Copied ✓';
+        setTimeout(() => { if ($('shareSvgCopy')) $('shareSvgCopy').textContent = 'Copy link'; }, 1500);
+      }
+    } catch {
+      window.prompt('Shareable SVG diagram link:', location.href);
+    }
+  });
   $('exportSvg').addEventListener('click', exportDiagramSvg);
+  window.addEventListener('hashchange', async () => {
+    if (!location.hash.startsWith('#s=')) return;
+    const sharedSnap = await resolveSharedFromUrl();
+    if (sharedSnap) {
+      chooseMission(workbench, { snapshot: sharedSnap });
+      message = `Opened shared project · ${sharedSnap.name || 'Circuit'} (${sharedSnap.projectId || ensureProjectId()})`;
+      updateStatus();
+      const params = new URLSearchParams(location.search);
+      if (params.get('view') === 'svg' || params.get('svg') === '1') openSharedSvgView(sharedSnap);
+    }
+  });
   $('reset').addEventListener('click', () => chooseMission(mission, { reset: true }));
   $('zoomIn').addEventListener('click', () => animateZoomTo(zoom * 1.2));
   $('zoomOut').addEventListener('click', () => animateZoomTo(zoom / 1.2));

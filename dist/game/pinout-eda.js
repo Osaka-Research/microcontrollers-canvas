@@ -476,6 +476,168 @@
     return { banks, order };
   }
 
+  const PROJECT_ID_RE = /^[a-z0-9]{6,16}$/;
+  const ID_ALPHABET = 'abcdefghjkmnpqrstuvwxyz23456789';
+
+  function isValidProjectId(id) {
+    return typeof id === 'string' && PROJECT_ID_RE.test(id);
+  }
+
+  function generateProjectId(length = 9) {
+    const bytes = new Uint8Array(length);
+    if (globalThis.crypto?.getRandomValues) {
+      globalThis.crypto.getRandomValues(bytes);
+    } else {
+      for (let i = 0; i < length; i++) bytes[i] = Math.floor(Math.random() * 256);
+    }
+    let out = '';
+    for (let i = 0; i < length; i++) out += ID_ALPHABET[bytes[i] % ID_ALPHABET.length];
+    return out;
+  }
+
+  function bytesToBase64Url(bytes) {
+    let binary = '';
+    for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+    const b64 = typeof btoa === 'function'
+      ? btoa(binary)
+      : Buffer.from(bytes).toString('base64');
+    return b64.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  }
+
+  function base64UrlToBytes(str) {
+    const pad = str.length % 4 === 0 ? '' : '='.repeat(4 - (str.length % 4));
+    const b64 = str.replace(/-/g, '+').replace(/_/g, '/') + pad;
+    if (typeof atob === 'function') {
+      const binary = atob(b64);
+      const out = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i++) out[i] = binary.charCodeAt(i);
+      return out;
+    }
+    return new Uint8Array(Buffer.from(b64, 'base64'));
+  }
+
+  function packShareSnapshot(snapshot) {
+    const project = snapshot?.project;
+    if (!project || !Array.isArray(project.nodes) || !Array.isArray(project.wires)) {
+      throw new Error('Invalid diagram snapshot.');
+    }
+    const id = isValidProjectId(snapshot.projectId) ? snapshot.projectId : generateProjectId();
+    const nodes = project.nodes.map(n => {
+      const compact = { i: n.id, t: n.type };
+      if (n.pack) compact.p = n.pack;
+      if (Number.isFinite(n.ohms)) compact.o = n.ohms;
+      if (Array.isArray(n.pinDirections) && n.pinDirections.length) compact.d = n.pinDirections;
+      if (Number.isFinite(n.value)) compact.v = n.value;
+      if (Number.isFinite(n.distanceCm)) compact.c = n.distanceCm;
+      return compact;
+    });
+    const wires = project.wires.map(w => [w.from, w.pin, w.to, w.toPin ?? 0]);
+    const pos = {};
+    for (const [k, v] of Object.entries(snapshot.positions || {})) {
+      if (v && Number.isFinite(v.x) && Number.isFinite(v.y)) {
+        pos[k] = [Math.round(v.x), Math.round(v.y)];
+      }
+    }
+    const packed = {
+      v: 1,
+      id,
+      n: String(snapshot.name || project.name || 'Shared circuit').slice(0, 80),
+      nodes,
+      wires
+    };
+    if (Object.keys(pos).length) packed.pos = pos;
+    if (snapshot.assignedBanks && Object.keys(snapshot.assignedBanks).length) packed.b = snapshot.assignedBanks;
+    if (snapshot.wireColors && Object.keys(snapshot.wireColors).length) packed.col = snapshot.wireColors;
+    return packed;
+  }
+
+  function unpackShareSnapshot(packed, registry, makeNode) {
+    if (!packed || typeof packed !== 'object' || !Array.isArray(packed.nodes) || !Array.isArray(packed.wires)) {
+      throw new Error('Unreadable shared project data.');
+    }
+    if (!packed.nodes.length || packed.nodes.length > 150 || packed.wires.length > 600) {
+      throw new Error('Shared project exceeds size limits.');
+    }
+    const nodes = packed.nodes.map(item => {
+      if (!item || typeof item.i !== 'string' || typeof item.t !== 'string') {
+        throw new Error('Invalid component in shared project.');
+      }
+      const node = makeNode(item.i, item.t, registry);
+      if (typeof item.p === 'string') node.pack = item.p;
+      if (Number.isFinite(item.o)) node.ohms = item.o;
+      if (Array.isArray(item.d)) node.pinDirections = item.d.slice();
+      if (Number.isFinite(item.v)) node.value = item.v;
+      if (Number.isFinite(item.c)) node.distanceCm = item.c;
+      return node;
+    });
+    const wires = packed.wires.map(tuple => {
+      if (!Array.isArray(tuple) || tuple.length < 4) throw new Error('Invalid wire in shared project.');
+      return { from: String(tuple[0]), pin: Number(tuple[1]), to: String(tuple[2]), toPin: Number(tuple[3]) };
+    });
+    const positions = {};
+    for (const [k, pair] of Object.entries(packed.pos || {})) {
+      if (Array.isArray(pair) && Number.isFinite(pair[0]) && Number.isFinite(pair[1])) {
+        positions[k] = { x: pair[0], y: pair[1] };
+      }
+    }
+    const projectId = isValidProjectId(packed.id) ? packed.id : generateProjectId();
+    const name = typeof packed.n === 'string' && packed.n.trim() ? packed.n.trim().slice(0, 80) : 'Shared circuit';
+    return {
+      projectId,
+      name,
+      sequence: nodes.length,
+      project: { name: 'Blockcraft', boards: [], nodes, wires },
+      positions,
+      assignedBanks: packed.b && typeof packed.b === 'object' ? packed.b : {},
+      remarks: {},
+      wireColors: packed.col && typeof packed.col === 'object' ? packed.col : {}
+    };
+  }
+
+  async function compressBytes(bytes) {
+    if (typeof CompressionStream !== 'function') return null;
+    const stream = new Blob([bytes]).stream().pipeThrough(new CompressionStream('deflate-raw'));
+    return new Uint8Array(await new Response(stream).arrayBuffer());
+  }
+
+  async function decompressBytes(bytes) {
+    if (typeof DecompressionStream !== 'function') {
+      throw new Error('This browser cannot decompress shared links.');
+    }
+    const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
+    return new Uint8Array(await new Response(stream).arrayBuffer());
+  }
+
+  async function encodeSharePayload(snapshot) {
+    const packed = packShareSnapshot(snapshot);
+    const jsonBytes = new TextEncoder().encode(JSON.stringify(packed));
+    try {
+      const zipped = await compressBytes(jsonBytes);
+      if (zipped && zipped.length < jsonBytes.length) {
+        return { projectId: packed.id, token: 'z.' + bytesToBase64Url(zipped) };
+      }
+    } catch { /* fall back to uncompressed base64url */ }
+    return { projectId: packed.id, token: 'j.' + bytesToBase64Url(jsonBytes) };
+  }
+
+  async function decodeSharePayload(token, registry, makeNode) {
+    if (typeof token !== 'string' || token.length < 4 || token.length > 65536) {
+      throw new Error('Invalid share link.');
+    }
+    const prefix = token.slice(0, 2);
+    const body = token.slice(2);
+    let rawBytes;
+    if (prefix === 'z.') {
+      rawBytes = await decompressBytes(base64UrlToBytes(body));
+    } else if (prefix === 'j.') {
+      rawBytes = base64UrlToBytes(body);
+    } else {
+      throw new Error('Unsupported share link format.');
+    }
+    const packed = JSON.parse(new TextDecoder().decode(rawBytes));
+    return unpackShareSnapshot(packed, registry, makeNode);
+  }
+
   const api = {
     assignRefDesignators,
     extractNetlist,
@@ -483,7 +645,13 @@
     buildBom,
     formatBomCsv,
     formatKiCadNetlist,
-    computeOptimalFloorplan
+    computeOptimalFloorplan,
+    isValidProjectId,
+    generateProjectId,
+    packShareSnapshot,
+    unpackShareSnapshot,
+    encodeSharePayload,
+    decodeSharePayload
   };
   root.BlockcraftEDA = api;
   if (typeof module !== 'undefined' && module.exports) module.exports = api;

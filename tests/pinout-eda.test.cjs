@@ -11,7 +11,11 @@ const {
   buildBom,
   formatBomCsv,
   formatKiCadNetlist,
-  computeOptimalFloorplan
+  computeOptimalFloorplan,
+  isValidProjectId,
+  generateProjectId,
+  encodeSharePayload,
+  decodeSharePayload
 } = require('../dist/game/pinout-eda.js');
 
 registry.replace(definitions);
@@ -134,4 +138,46 @@ test('computeOptimalFloorplan places left-pin blocks in bank 0 and right-pin blo
   assert.equal(banks.get('rightTop'), 2);
   assert.equal(banks.get('rightBottom'), 2);
   assert.ok(order.indexOf('rightTop') < order.indexOf('rightBottom'));
+});
+
+test('shareable project links mint unique IDs and round-trip compressed circuit snapshots cleanly', async () => {
+  const idA = generateProjectId();
+  const idB = generateProjectId();
+  assert.ok(isValidProjectId(idA));
+  assert.ok(isValidProjectId(idB));
+  assert.notEqual(idA, idB);
+  assert.equal(isValidProjectId('../evil'), false);
+
+  const r1 = makeNode('r1', 'resistor', registry);
+  r1.ohms = 470;
+  const snapshot = {
+    projectId: idA,
+    name: 'Shared Blink',
+    sequence: 3,
+    project: {
+      name: 'Blockcraft',
+      boards: [],
+      nodes: [makeNode('controller', 'adafruit-4806', registry), r1],
+      wires: [{ from: 'controller', pin: 0, to: 'r1', toPin: 0 }]
+    },
+    positions: { r1: { x: 120.4, y: -40.7 } },
+    assignedBanks: { controller: 1, r1: 2 },
+    wireColors: { 'controller:0->r1:0': '#22f5e6' }
+  };
+
+  const { projectId, token } = await encodeSharePayload(snapshot);
+  assert.equal(projectId, idA);
+  assert.match(token, /^[zj]\.[A-Za-z0-9_-]+$/);
+
+  const restored = await decodeSharePayload(token, registry, makeNode);
+  assert.equal(restored.projectId, idA);
+  assert.equal(restored.name, 'Shared Blink');
+  assert.equal(restored.project.nodes.length, 2);
+  assert.equal(restored.project.nodes[1].ohms, 470);
+  assert.deepEqual(restored.project.wires, [{ from: 'controller', pin: 0, to: 'r1', toPin: 0 }]);
+  assert.deepEqual(restored.positions, { r1: { x: 120, y: -41 } });
+  assert.deepEqual(restored.assignedBanks, { controller: 1, r1: 2 });
+  assert.deepEqual(restored.wireColors, { 'controller:0->r1:0': '#22f5e6' });
+
+  await assert.rejects(() => decodeSharePayload('bad-token', registry, makeNode));
 });

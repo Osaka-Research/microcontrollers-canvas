@@ -52,7 +52,9 @@ function sanitizeDiagramPayload(body) {
     throw Error('A valid diagram project is required.');
   }
   const name = typeof body.name === 'string' && body.name.trim() ? body.name.trim().slice(0, 80) : 'Blockcraft diagram';
+  const projectId = typeof body.projectId === 'string' && /^[a-z0-9]{6,16}$/.test(body.projectId) ? body.projectId : undefined;
   return {
+    ...(projectId ? { projectId } : {}),
     name,
     savedAt: new Date().toISOString(),
     sequence: Number.isFinite(body.sequence) ? body.sequence : 0,
@@ -461,6 +463,53 @@ const server = http.createServer(async (req, res) => {
       await writeFile(path.join(pinoutDiagramsDir, id + '.json'), JSON.stringify(record, null, 2) + '\n', 'utf8');
       return send(res, 201, { diagram: record });
     } catch (error) { return send(res, 400, { error: error.message }); }
+  }
+  if (url.pathname === '/api/pinout/share' && req.method === 'POST') {
+    let body;
+    try { body = await requestBody(req, 2 * 1024 * 1024); }
+    catch (error) { return send(res, 400, { error: error.message }); }
+    try {
+      const diagram = sanitizeDiagramPayload(body);
+      const id = diagram.projectId || Math.random().toString(36).slice(2, 11).replace(/[^a-z0-9]/g, 'a');
+      const sharesDir = path.join(pinoutDiagramsDir, 'shares');
+      await mkdir(sharesDir, { recursive: true });
+      const record = { id, ...diagram, projectId: id };
+      await writeFile(path.join(sharesDir, id + '.json'), JSON.stringify(record, null, 2) + '\n', 'utf8');
+      let hasSvg = false;
+      if (typeof body?.svg === 'string' && body.svg.length <= 2 * 1024 * 1024) {
+        const trimmed = body.svg.trim();
+        if ((trimmed.startsWith('<?xml') || trimmed.startsWith('<svg')) && !/<script\b/i.test(trimmed)) {
+          await writeFile(path.join(sharesDir, id + '.svg'), trimmed + '\n', 'utf8');
+          hasSvg = true;
+        }
+      }
+      return send(res, 201, { id, svgUrl: hasSvg ? `/api/pinout/share/${id}.svg` : null, diagram: record });
+    } catch (error) { return send(res, 400, { error: error.message }); }
+  }
+  const shareSvgId = /^\/api\/pinout\/share\/([a-z0-9]{6,16})\.svg$/.exec(url.pathname)?.[1];
+  if (shareSvgId && req.method === 'GET') {
+    try {
+      const svg = await readFile(path.join(pinoutDiagramsDir, 'shares', shareSvgId + '.svg'), 'utf8');
+      res.writeHead(200, {
+        'Content-Type': 'image/svg+xml; charset=utf-8',
+        'Cache-Control': 'no-cache',
+        'X-Content-Type-Options': 'nosniff',
+        'Content-Security-Policy': "default-src 'none'; img-src data:; style-src 'unsafe-inline'"
+      });
+      res.end(svg);
+      return;
+    } catch {
+      return send(res, 404, { error: 'Shared circuit SVG not found.' });
+    }
+  }
+  const shareId = /^\/api\/pinout\/share\/([a-z0-9]{6,16})$/.exec(url.pathname)?.[1];
+  if (shareId && req.method === 'GET') {
+    try {
+      const raw = await readFile(path.join(pinoutDiagramsDir, 'shares', shareId + '.json'), 'utf8');
+      return send(res, 200, { diagram: JSON.parse(raw) });
+    } catch {
+      return send(res, 404, { error: 'Shared project not found.' });
+    }
   }
   if (url.pathname === '/api/codex/remarks' && req.method === 'GET') {
     try {

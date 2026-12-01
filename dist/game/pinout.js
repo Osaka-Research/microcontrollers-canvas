@@ -8,7 +8,7 @@
   const registry = window.ComponentRegistry;
   const model = RobotModel;
   const { makeNode, applyPlan } = window.BlockcraftPinout;
-  const { pitch, clearance, planCrossings, crossingHeight, allocateTracks, createFreeRouter } = window.BlockcraftRouting;
+  const { pitch, clearance, planCrossings, crossingHeight, allocateTracks, createFreeRouter, computeSchematicTopology } = window.BlockcraftRouting;
   const gutterStyles = ['--wire-left', '--wire-middle', '--wire-right'];
   const hotbar = $('hotbar');
   const blocks = $('blocks');
@@ -19,7 +19,7 @@
   const pen = canvas.getContext('2d');
   const local = ['127.0.0.1', 'localhost', '[::1]'].includes(location.hostname);
   const workbench = 'codex';
-  const starterTypes = ['led', 'servo', 'motor', 'ultrasonic', 'pushbutton', 'motorDriver', 'battery', 'resistor'];
+  const isRealCatalogPart = def => Boolean(def && /^(adafruit|pololu)-/.test(def.id) && def.enabled !== false && (def.pins?.length || 0) >= 2);
   const wireColors = { signal: '#ffca6c', power: '#ff8a7d', ground: '#82cffa' };
   const uniqueWirePalette = ['#ff4fd8', '#22f5e6', '#a6ff3d', '#c084fc', '#ff7b29', '#38f9a5', '#ff6b9d', '#f5f240', '#70a1ff', '#00e5ff'];
   const MIN_ZOOM = 0.55;
@@ -105,6 +105,7 @@
   let canvasLogicalHeight = 0;
   let canvasScale = 1;
   let renderedPaths = [];
+  let renderedJunctions = [];
   let animFrame = 0;
   const wireAnimations = new WeakMap();
   const snakeBursts = new WeakMap();
@@ -2098,11 +2099,24 @@
     return forward ? out : out.reverse();
   }
 
-  function traceRoundedPath(pts) {
+  function traceRoundedPath(pts, hops = null) {
     if (pts.length < 2) return false;
     pen.beginPath();
     pen.moveTo(pts[0][0], pts[0][1]);
+    const emitSegmentHops = segIdx => {
+      const list = hops?.get(segIdx);
+      if (!list || !list.length) return;
+      const a0 = pts[segIdx], a1 = pts[segIdx + 1];
+      const ltr = a1[0] >= a0[0];
+      for (const hop of list) {
+        const entryX = ltr ? hop.x - hop.r : hop.x + hop.r;
+        pen.lineTo(entryX, hop.y);
+        // Semicircular IEEE 315 bridge hop arcing upward over the crossed vertical trace.
+        pen.arc(hop.x, hop.y, hop.r, ltr ? Math.PI : 0, ltr ? 0 : Math.PI, !ltr);
+      }
+    };
     for (let i = 1; i < pts.length - 1; i++) {
+      emitSegmentHops(i - 1);
       const prev = pts[i - 1];
       const curr = pts[i];
       const next = pts[i + 1];
@@ -2112,7 +2126,7 @@
       const dy2 = next[1] - curr[1];
       const len1 = Math.hypot(dx1, dy1);
       const len2 = Math.hypot(dx2, dy2);
-      const r = Math.min(6, len1 * 0.42, len2 * 0.42);
+      const r = Math.min(4, len1 * 0.35, len2 * 0.35);
       if (r < 1) {
         pen.lineTo(curr[0], curr[1]);
       } else {
@@ -2120,6 +2134,7 @@
         pen.quadraticCurveTo(curr[0], curr[1], curr[0] + (dx2 / len2) * r, curr[1] + (dy2 / len2) * r);
       }
     }
+    emitSegmentHops(pts.length - 2);
     const last = pts[pts.length - 1];
     pen.lineTo(last[0], last[1]);
     return true;
@@ -2131,8 +2146,8 @@
     return matchesEnd(wire.from, wire.pin) || matchesEnd(wire.to, wire.toPin ?? 0);
   }
 
-  function strokePath(pts, color, focused, dimmed, highlighted = false) {
-    if (!traceRoundedPath(pts)) return;
+  function strokePath(pts, color, focused, dimmed, highlighted = false, hops = null) {
+    if (!traceRoundedPath(pts, hops)) return;
     pen.globalAlpha = dimmed ? 0.32 : 1;
     pen.strokeStyle = '#151e17';
     pen.lineWidth = highlighted ? 7.2 : (focused && selectedPin !== undefined ? 6.5 : 5.5);
@@ -2141,6 +2156,20 @@
     pen.lineWidth = highlighted ? 3.8 : (focused && selectedPin !== undefined ? 3.25 : 2.75);
     pen.stroke();
     pen.globalAlpha = 1;
+  }
+
+  function drawJunctionDots() {
+    if (!renderedJunctions.length) return;
+    for (const dot of renderedJunctions) {
+      pen.fillStyle = '#0f1711';
+      pen.beginPath();
+      pen.arc(dot.x, dot.y, 5.2, 0, Math.PI * 2);
+      pen.fill();
+      pen.fillStyle = dot.color;
+      pen.beginPath();
+      pen.arc(dot.x, dot.y, 3.6, 0, Math.PI * 2);
+      pen.fill();
+    }
   }
 
   function drawWireEndpointCaps(metrics, color) {
@@ -2390,7 +2419,7 @@
           drawSnake(metrics, headDist, revealAnim.reverse, color, true, baseAlpha);
           continue;
         }
-        strokePath(metrics.points, color, focused, dimmed, highlighted);
+        strokePath(metrics.points, color, focused, dimmed, highlighted, entry.hops);
         if (highlighted) drawWireEndpointCaps(metrics, color);
         const pingElapsed = elapsed - duration;
         if (pingElapsed < 420) {
@@ -2399,7 +2428,7 @@
         }
         revealAnim.done = true;
       } else {
-        strokePath(metrics.points, color, focused, dimmed, highlighted);
+        strokePath(metrics.points, color, focused, dimmed, highlighted, entry.hops);
         if (highlighted) drawWireEndpointCaps(metrics, color);
       }
 
@@ -2439,7 +2468,42 @@
         }
       }
     }
+    drawJunctionDots();
     if (wireDrag?.moved) drawWireDragPreview(now);
+  }
+
+  function applySchematicTopology(list) {
+    if (!list.length) {
+      renderedJunctions = [];
+      return list;
+    }
+    // Union-find electrical nets: wires sharing a pin or ground rail belong to one electrical net.
+    const parent = list.map((_, idx) => idx);
+    const find = x => (parent[x] === x ? x : (parent[x] = find(parent[x])));
+    const unite = (a, b) => { parent[find(a)] = find(b); };
+    const byPin = new Map();
+    let firstGround = -1;
+    list.forEach((entry, idx) => {
+      const w = entry.wire;
+      const role = model.wireRole(project, w);
+      if (role === 'ground') {
+        if (firstGround >= 0) unite(firstGround, idx);
+        else firstGround = idx;
+      }
+      for (const pinKey of [`${w.from}:${w.pin}`, `${w.to}:${w.toPin ?? 0}`]) {
+        if (byPin.has(pinKey)) unite(byPin.get(pinKey), idx);
+        else byPin.set(pinKey, idx);
+      }
+    });
+    const topoInput = list.map((entry, idx) => ({
+      points: entry.metrics.points,
+      netId: find(idx),
+      color: wireCustomColors.get(entry.wire) || entry.color
+    }));
+    const { hopsByWire, junctions } = computeSchematicTopology(topoInput);
+    list.forEach((entry, idx) => { entry.hops = hopsByWire[idx]; });
+    renderedJunctions = junctions;
+    return list;
   }
 
   function recordWire(list, wire, rawPoints, index) {
@@ -2500,6 +2564,7 @@
 
     if (!routes.length) {
       renderedPaths = [];
+      renderedJunctions = [];
       if (wireDrag?.moved) {
         paintWires(performance.now());
         ensureAnimLoop();
@@ -2525,7 +2590,7 @@
       };
     }
     if (mission === workbench || positions.size) {
-      renderedPaths = buildMovedWires(rect, width, height, endpoint);
+      renderedPaths = applySchematicTopology(buildMovedWires(rect, width, height, endpoint));
       paintWires(performance.now());
       ensureAnimLoop();
       return;
@@ -2587,7 +2652,7 @@
         [to.elbow + (to.side ? 5 : -5), to.branchY], [to.elbow, to.y], [to.x, to.y]
       ], index);
     });
-    renderedPaths = list;
+    renderedPaths = applySchematicTopology(list);
     paintWires(performance.now());
     ensureAnimLoop();
   }
@@ -3181,11 +3246,24 @@
     }[ch]));
   }
 
-  function svgRoundedPath(pts) {
+  function svgRoundedPath(pts, hops = null) {
     if (!pts || pts.length < 2) return '';
     const f = n => Number(n.toFixed(2));
     let d = `M ${f(pts[0][0])} ${f(pts[0][1])}`;
+    const emitSegmentHops = segIdx => {
+      const list = hops?.get(segIdx);
+      if (!list || !list.length) return;
+      const a0 = pts[segIdx], a1 = pts[segIdx + 1];
+      const ltr = a1[0] >= a0[0];
+      for (const hop of list) {
+        const entryX = ltr ? hop.x - hop.r : hop.x + hop.r;
+        const exitX = ltr ? hop.x + hop.r : hop.x - hop.r;
+        // Sweep flag 1 arcs upward left->right, 0 arcs upward right->left in SVG Y-down coordinates.
+        d += ` L ${f(entryX)} ${f(hop.y)} A ${f(hop.r)} ${f(hop.r)} 0 0 ${ltr ? 1 : 0} ${f(exitX)} ${f(hop.y)}`;
+      }
+    };
     for (let i = 1; i < pts.length - 1; i++) {
+      emitSegmentHops(i - 1);
       const prev = pts[i - 1];
       const curr = pts[i];
       const next = pts[i + 1];
@@ -3195,7 +3273,7 @@
       const dy2 = next[1] - curr[1];
       const len1 = Math.hypot(dx1, dy1);
       const len2 = Math.hypot(dx2, dy2);
-      const r = Math.min(6, len1 * 0.42, len2 * 0.42);
+      const r = Math.min(4, len1 * 0.35, len2 * 0.35);
       if (r < 1) {
         d += ` L ${f(curr[0])} ${f(curr[1])}`;
       } else {
@@ -3203,6 +3281,7 @@
         d += ` Q ${f(curr[0])} ${f(curr[1])} ${f(curr[0] + (dx2 / len2) * r)} ${f(curr[1] + (dy2 / len2) * r)}`;
       }
     }
+    emitSegmentHops(pts.length - 2);
     const last = pts[pts.length - 1];
     d += ` L ${f(last[0])} ${f(last[1])}`;
     return d;
@@ -3323,7 +3402,7 @@
       : renderedPaths;
     const wireParts = [];
     for (const entry of orderedWires) {
-      const d = svgRoundedPath(entry.metrics.points);
+      const d = svgRoundedPath(entry.metrics.points, entry.hops);
       if (!d) continue;
       const customColor = wireCustomColors.get(entry.wire);
       const color = customColor || entry.color;
@@ -3341,6 +3420,9 @@
           : '') +
         `</g>`
       );
+    }
+    for (const dot of renderedJunctions) {
+      wireParts.push(`<circle cx="${f(dot.x)}" cy="${f(dot.y)}" r="3.6" fill="${escapeXml(dot.color)}" stroke="#0f1711" stroke-width="1.6"/>`);
     }
 
     const legendY = vy + 24;
@@ -3413,7 +3495,9 @@
       const displacedId = 'block' + (++sequence);
       displaced.id = displacedId;
       const isArduinoPart = /arduino|shield/i.test(currentMainDef?.name || '');
-      const replacementType = isArduinoPart && registry.get('adafruit-4806') ? 'adafruit-4806' : 'esp8266';
+      const replacementType = isArduinoPart && registry.get('adafruit-4806')
+        ? 'adafruit-4806'
+        : (controllerBoards()[0]?.id || 'adafruit-4806');
       const replacement = makeNode('controller', replacementType, registry);
       const rest = project.nodes.slice(1).filter(n => n.id !== 'power');
       project.nodes = [replacement, displaced, ...rest];
@@ -3430,11 +3514,10 @@
     if (project.wires.length) queueWireSnakes(project.wires);
   }
 
-  const featuredBoardIds = ['esp8266', 'adafruit-4806', 'adafruit-191', 'adafruit-193', 'adafruit-5312', 'adafruit-5650', 'adafruit-4877'];
+  const featuredBoardIds = ['adafruit-4806', 'adafruit-2821', 'adafruit-5400', 'adafruit-5310', 'adafruit-5650', 'adafruit-4884', 'adafruit-191', 'adafruit-4877'];
 
   function isControllerBoard(def) {
-    if (!def || def.enabled === false) return false;
-    if (def.id === 'esp8266') return true;
+    if (!def || !isRealCatalogPart(def)) return false;
     if (!/^microcontroller/i.test(def.category || '')) return false;
     if (/\b(shield|featherwing|bonnet|hat|cape|backpack|adapter)\b/i.test(def.name || '')) return false;
     const pins = def.pins || [];
@@ -3523,8 +3606,10 @@
     return added;
   }
 
-  function createWorkbenchProject(boardType = 'esp8266') {
-    const controller = makeNode('controller', registry.get(boardType) ? boardType : 'esp8266', registry);
+  function createWorkbenchProject(boardType = 'adafruit-4806') {
+    const fallback = controllerBoards()[0]?.id || 'adafruit-4806';
+    const chosen = (registry.get(boardType) && isControllerBoard(registry.get(boardType))) ? boardType : fallback;
+    const controller = makeNode('controller', chosen, registry);
     const proj = { name: 'Blockcraft', boards: [], nodes: [controller], wires: [] };
     attachStarterPower(proj, controller);
     return proj;
@@ -3797,12 +3882,9 @@
 
   function updateCatalog(definitions, liveIds) {
     registry.replace(definitions);
-    const priority = def => {
-      const position = starterTypes.indexOf(def.id);
-      return position < 0 ? starterTypes.length : position;
-    };
-    catalog = registry.entries.filter(def => def.id !== 'board' && def.enabled !== false && def.pins.length && (!liveIds || liveIds.has(def.id)))
-      .sort((a, b) => priority(a) - priority(b) || (a.label || a.name).localeCompare(b.label || b.name));
+    catalog = registry.entries
+      .filter(def => isRealCatalogPart(def) && (!liveIds || liveIds.has(def.id)))
+      .sort((a, b) => (a.label || a.name).localeCompare(b.label || b.name));
     hotbarVersion = '';
   }
 

@@ -82,9 +82,10 @@ const enabledClause = catalogCols.includes('enabled') ? 'WHERE enabled = 1' : ''
 const rows = db.prepare(`SELECT ${jsonCol} AS raw FROM component_catalog ${enabledClause}`).all();
 
 const byId = new Map();
-// Preserve existing starter definitions first so core IDs and pin ordering stay first.
+// Keep minimal built-in simulator definitions needed by demo missions & unit tests (hidden from workbench catalog).
+const DEMO_SIM_IDS = new Set(['esp8266', 'led', 'resistor', 'motor', 'motorDriver', 'servo', 'battery', 'ultrasonic']);
 for (const starter of existing.definitions || []) {
-  if (starter?.id && !starter.id.startsWith('adafruit-') && !starter.id.startsWith('pololu-')) {
+  if (starter?.id && DEMO_SIM_IDS.has(starter.id)) {
     byId.set(starter.id, starter);
   }
 }
@@ -95,6 +96,8 @@ for (const row of rows) {
   let parsed;
   try { parsed = JSON.parse(row.raw); } catch { continue; }
   if (!parsed?.id || parsed.enabled === false) continue;
+  if (!/^(adafruit|pololu)-/.test(parsed.id)) continue;
+  if (!Array.isArray(parsed.pins) || parsed.pins.length < 2) continue;
   const compact = compactDefinition(parsed, cdnMap);
   byId.set(compact.id, compact);
 }

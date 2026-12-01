@@ -48,3 +48,25 @@ test('free routing avoids moved blocks and finds distinct grid edges for paralle
     }
   }
 });
+
+test('schematic topology adds bridge hops on non-connected crossings and junction dots on shared nets', () => {
+  const { computeSchematicTopology } = require('../dist/game/pinout-routing.js');
+  const entries = [
+    // Wire 0: horizontal signal net 1 crossing two vertical wires (net 2 and net 3)
+    { points: [[10, 50], [160, 50]], netId: 1, color: '#ffca6c' },
+    // Wire 1: vertical wire on different net 2 at x=60
+    { points: [[60, 10], [60, 100]], netId: 2, color: '#ff8a7d' },
+    // Wire 2: vertical wire on different net 3 at x=110
+    { points: [[110, 10], [110, 100]], netId: 3, color: '#82cffa' },
+    // Wire 3: vertical wire on SAME net 1 (T-junction at x=140, y=50)
+    { points: [[140, 50], [140, 100]], netId: 1, color: '#ffca6c' }
+  ];
+  const { hopsByWire, junctions } = computeSchematicTopology(entries);
+  const wire0Hops = hopsByWire[0].get(0) || [];
+  assert.deepEqual(wire0Hops.map(h => h.x), [60, 110]);
+  assert.equal(hopsByWire[1].size, 0);
+  assert.equal(hopsByWire[2].size, 0);
+  assert.equal(junctions.length, 1);
+  assert.equal(junctions[0].x, 140);
+  assert.equal(junctions[0].y, 50);
+});

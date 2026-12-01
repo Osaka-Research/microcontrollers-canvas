@@ -27,17 +27,50 @@ export function missingPartName(value) {
 function productMeta(html) {
   const meta = new Map();
   for (const tag of html.match(/<meta\b[^>]*>/gi) || []) {
-    const property = /\bproperty\s*=\s*["']([^"']+)["']/i.exec(tag)?.[1];
+    const key = /\b(?:property|name)\s*=\s*["']([^"']+)["']/i.exec(tag)?.[1]?.toLowerCase();
     const value = /\bcontent\s*=\s*["']([^"']+)["']/i.exec(tag)?.[1];
-    if (property && value && !meta.has(property)) meta.set(property, decodeHtmlEntities(value));
+    if (key && value && !meta.has(key)) meta.set(key, decodeHtmlEntities(value));
   }
-  return { name: meta.get('og:title')?.trim(), imageUrl: meta.get('og:image') };
+  let name = meta.get('og:title')?.trim() || meta.get('twitter:title')?.trim();
+  let imageUrl = meta.get('og:image') || meta.get('twitter:image');
+  if (!name) {
+    const titleMatch = /<title[^>]*>([^<]+)<\/title>/i.exec(html);
+    if (titleMatch) name = decodeHtmlEntities(titleMatch[1]).replace(/\s*[:|–-]\s*(?:Adafruit Industries|Pololu).*$/i, '').trim();
+  }
+  if (!imageUrl) {
+    const imgMatch = /"image"\s*:\s*(?:\[\s*)?"(https:\/\/[^"]+\.(?:jpg|jpeg|png|webp)(?:\?[^"]*)?)"/i.exec(html);
+    if (imgMatch) imageUrl = decodeHtmlEntities(imgMatch[1]);
+  }
+  return { name, imageUrl };
 }
 
-async function supplierFetch(url, fetchImpl) {
-  const response = await fetchImpl(url, { redirect: 'error', signal: AbortSignal.timeout(15_000) });
-  if (!response.ok) throw Error('Supplier returned HTTP ' + response.status + '.');
-  return response;
+function isAllowedSupplierHost(url, vendor) {
+  if (url.protocol !== 'https:' || url.port || url.username || url.password) return false;
+  const hostPattern = vendor === 'pololu' ? /(^|\.)pololu(-files)?\.com$/ : /(^|\.)adafruit\.com$/;
+  return hostPattern.test(url.hostname);
+}
+
+async function supplierFetch(url, fetchImpl, vendor) {
+  let current = new URL(url);
+  for (let hops = 0; hops < 3; hops++) {
+    if (vendor && !isAllowedSupplierHost(current, vendor)) {
+      throw Error('Supplier redirect pointed outside the allowed supplier host.');
+    }
+    const response = await fetchImpl(current.href, {
+      redirect: 'manual',
+      headers: { 'User-Agent': 'MicrocontrollersCanvas/1.0 (+local-research)' },
+      signal: AbortSignal.timeout(20_000)
+    });
+    if (response.status >= 300 && response.status < 400) {
+      const location = response.headers?.get?.('location');
+      if (!location) throw Error('Supplier returned an empty redirect.');
+      current = new URL(location, current);
+      continue;
+    }
+    if (!response.ok) throw Error('Supplier returned HTTP ' + response.status + '.');
+    return response;
+  }
+  throw Error('Supplier returned too many redirects.');
 }
 
 async function readPhoto(response) {
@@ -70,15 +103,15 @@ async function stageProduct(product, { databasePath, rootDir, fetchImpl }) {
 
   let metadata = { name: archived?.name, imageUrl: archived?.image_url };
   if (!metadata.name || !metadata.imageUrl) {
-    metadata = productMeta(await (await supplierFetch(url, fetchImpl)).text());
+    const fetched = productMeta(await (await supplierFetch(url, fetchImpl, vendor)).text());
+    metadata = { name: metadata.name || fetched.name, imageUrl: metadata.imageUrl || fetched.imageUrl };
   }
   if (!metadata.name || !metadata.imageUrl) throw Error('The product page did not provide a name and photo.');
   const imageUrl = new URL(metadata.imageUrl, url);
-  const mediaDomain = vendor === 'pololu' ? /(^|\.)pololu(-files)?\.com$/ : /(^|\.)adafruit\.com$/;
-  if (imageUrl.protocol !== 'https:' || imageUrl.port || imageUrl.username || imageUrl.password || !mediaDomain.test(imageUrl.hostname)) {
+  if (!isAllowedSupplierHost(imageUrl, vendor)) {
     throw Error('The product photo is outside the supplier’s image hosts.');
   }
-  const { bytes, ext } = await readPhoto(await supplierFetch(imageUrl, fetchImpl));
+  const { bytes, ext } = await readPhoto(await supplierFetch(imageUrl.href, fetchImpl, vendor));
   const imageDir = path.join(archiveDir, 'images');
   await mkdir(imageDir, { recursive: true });
   const imagePath = path.join(imageDir, productId + '.' + ext);
@@ -105,7 +138,18 @@ async function stageProduct(product, { databasePath, rootDir, fetchImpl }) {
   return archiveDir;
 }
 
-export function createPartScraper({ databasePath, rootDir, getCatalog, onCatalogChanged, fetchImpl = globalThis.fetch, runProduct = null }) {
+export function createPartScraper({
+  databasePath,
+  rootDir,
+  getCatalog,
+  onCatalogChanged,
+  fetchImpl = globalThis.fetch,
+  runProduct = null,
+  provider = process.env.MCC_PINOUT_SCRAPER_PROVIDER || 'gemini',
+  model = process.env.MCC_PINOUT_GEMINI_MODEL || process.env.MCC_PINOUT_CODEX_MODEL || '',
+  agyBin = process.env.MCC_AGY_BIN || 'agy',
+  codexBin = process.env.CODEX_BIN || 'codex'
+}) {
   let active = false;
   function withDb(fn) {
     const db = new DatabaseSync(databasePath);
@@ -182,6 +226,34 @@ export function createPartScraper({ databasePath, rootDir, getCatalog, onCatalog
       .run(status, message, Date.now(), entry.key, entry.changed));
   }
 
+  function resetLookups({ retryErrors = false, retryNoMatch = false } = {}) {
+    const statuses = [];
+    if (retryErrors) statuses.push('error');
+    if (retryNoMatch) statuses.push('no_match');
+    if (!statuses.length) return 0;
+    const placeholders = statuses.map(() => '?').join(',');
+    return withDb(db => {
+      const info = db.prepare(`DELETE FROM pinout_part_lookups WHERE status IN (${placeholders})`).run(...statuses);
+      return Number(info?.changes || 0);
+    });
+  }
+
+  function queueStats() {
+    return withDb(db => {
+      const totalMissing = db.prepare('SELECT COUNT(*) AS n FROM pinout_missing_parts').get().n;
+      const pendingLookup = db.prepare(`SELECT COUNT(*) AS n FROM pinout_missing_parts missing
+        LEFT JOIN pinout_part_lookups lookup ON lookup.key=missing.key
+        WHERE missing.job_id IS NULL AND lookup.status IS NULL`).get().n;
+      const lookupCounts = Object.fromEntries(
+        db.prepare('SELECT status, COUNT(*) AS n FROM pinout_part_lookups GROUP BY status').all().map(r => [r.status, r.n])
+      );
+      const scraperCounts = Object.fromEntries(
+        db.prepare('SELECT status, COUNT(*) AS n FROM pinout_scraper_jobs GROUP BY status').all().map(r => [r.status, r.n])
+      );
+      return { totalMissing, pendingLookup, lookups: lookupCounts, scraperJobs: scraperCounts };
+    });
+  }
+
   function enqueue(product, input) {
     const now = Date.now();
     const name = missingPartName(input);
@@ -229,12 +301,17 @@ export function createPartScraper({ databasePath, rootDir, getCatalog, onCatalog
           const match = def => def.id === product.id || def.productUrl?.replace(/\/$/, '') === product.url;
           const existing = (await getCatalog()).find(match);
           if (existing) { finish('found', null, existing.id); continue; }
+          const vendorWorker = suppliers[product.vendor];
+          const resolvedModel = model || (
+            provider === 'gemini-api' ? vendorWorker.DEFAULT_GEMINI_API_MODEL
+              : (provider === 'codex' || provider === 'openai') ? vendorWorker.DEFAULT_CODEX_MODEL
+                : vendorWorker.DEFAULT_MODEL
+          );
           const result = runProduct ? await runProduct(product) :
-            await suppliers[product.vendor].runWorker({
+            await vendorWorker.runWorker({
               dbPath: databasePath, rootDir, archiveDir: await stageProduct(product, { databasePath, rootDir, fetchImpl }),
               productId: product.productId, limit: 1, delayMs: 0,
-              provider: 'codex', model: process.env.MCC_PINOUT_CODEX_MODEL || suppliers[product.vendor].DEFAULT_CODEX_MODEL,
-              codexBin: process.env.CODEX_BIN || 'codex'
+              provider, model: resolvedModel, agyBin, codexBin
             });
           onCatalogChanged();
           const ready = (await getCatalog()).find(match);
@@ -262,5 +339,5 @@ export function createPartScraper({ databasePath, rootDir, getCatalog, onCatalog
     } catch { /* The catalog may not have been imported yet. */ }
   }
 
-  return { enqueue, get, recordMissing, missingParts, claimLookup, finishLookup, resume };
+  return { enqueue, get, recordMissing, missingParts, claimLookup, finishLookup, resetLookups, queueStats, resume };
 }

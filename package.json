@@ -16,6 +16,7 @@
     "worker:pololu": "node scripts/pololu-catalog-worker.mjs",
     "worker:pololu:status": "node scripts/pololu-catalog-worker.mjs --status",
     "worker:missing-parts": "node scripts/find-missing-catalog-parts.mjs",
+    "worker:missing-parts:status": "node scripts/find-missing-catalog-parts.mjs --status",
     "worker:templates": "node scripts/template-catalog-worker.mjs",
     "worker:templates:status": "node scripts/template-catalog-worker.mjs --status",
     "worker:photos": "node scripts/photo-audit-worker.mjs",

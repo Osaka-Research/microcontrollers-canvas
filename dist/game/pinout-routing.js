@@ -41,16 +41,46 @@
     return ends.length;
   }
 
+  let poolSize = 0;
+  let poolBlocked = null;
+  let poolUsed = null;
+  let poolParent = null;
+  let poolG = null;
+  let poolSeen = null;
+  let poolClosed = null;
+  let poolDir = null;
+  let poolStamp = 0;
+
+  function ensurePool(count) {
+    if (count <= poolSize) return;
+    const size = Math.max(count, poolSize * 2, 4096);
+    poolSize = size;
+    poolBlocked = new Uint8Array(size);
+    poolUsed = new Uint8Array(size);
+    poolParent = new Int32Array(size);
+    poolG = new Int32Array(size);
+    poolSeen = new Uint32Array(size);
+    poolClosed = new Uint32Array(size);
+    poolDir = new Uint8Array(size);
+    poolStamp = 0;
+  }
+
   function createFreeRouter(width, height, obstacles) {
     const step = Math.max(pitch, Math.ceil(Math.sqrt(width * height / 32000)));
     const origin = step / 2;
     const cols = Math.max(1, Math.floor((width - origin) / step) + 1);
     const rows = Math.max(1, Math.floor((height - origin) / step) + 1);
     const count = cols * rows;
-    const blocked = new Uint8Array(count);
-    const used = new Uint8Array(count);
-    const parent = new Int32Array(count);
-    const queue = new Int32Array(count);
+    ensurePool(count);
+    const blocked = poolBlocked;
+    const used = poolUsed;
+    const parent = poolParent;
+    const gScore = poolG;
+    const seen = poolSeen;
+    const closed = poolClosed;
+    const enteredDir = poolDir;
+    blocked.fill(0, 0, count);
+    used.fill(0, 0, count);
     const deltas = [1, -1, cols, -cols];
     const clamp = (value, low, high) => Math.max(low, Math.min(value, high));
     const point = cell => [origin + (cell % cols) * step, origin + Math.floor(cell / cols) * step];
@@ -71,27 +101,95 @@
       return row * cols + col;
     }
 
+    // 0-2 bucketed A* on a 4-connected Manhattan grid: O(visited) with zero heap overhead.
     function find(from, to, avoidUsed) {
-      parent.fill(-1);
+      if (from === to) {
+        parent[from] = from;
+        return true;
+      }
+      if (++poolStamp >= 0x7fffffff) {
+        seen.fill(0, 0, count);
+        closed.fill(0, 0, count);
+        poolStamp = 1;
+      }
+      const stamp = poolStamp;
+      const toCol = to % cols;
+      const toRow = Math.floor(to / cols);
+      const fromCol = from % cols;
+      const fromRow = Math.floor(from / cols);
+      const f0 = Math.abs(fromCol - toCol) + Math.abs(fromRow - toRow);
+      const horizontal = fromCol <= toCol ? 0 : 1;
+      const vertical = fromRow <= toRow ? 2 : 3;
+      // Push order for LIFO buckets: preferred directions pushed last so they pop first.
+      const baseOrder = [vertical ^ 1, horizontal ^ 1, vertical, horizontal];
+      const buckets = [[from]];
+      let minBucket = 0;
+      seen[from] = stamp;
+      gScore[from] = 0;
       parent[from] = from;
-      queue[0] = from;
-      let size = 1;
-      const horizontal = from % cols <= to % cols ? 0 : 1;
-      const vertical = from <= to ? 2 : 3;
-      const directions = [horizontal, vertical, horizontal ^ 1, vertical ^ 1];
-      for (let head = 0; head < size && parent[to] < 0; head++) {
-        const cell = queue[head];
+      enteredDir[from] = 4;
+
+      while (minBucket < buckets.length) {
+        const bucket = buckets[minBucket];
+        if (!bucket || !bucket.length) {
+          minBucket++;
+          continue;
+        }
+        const cell = bucket.pop();
+        if (closed[cell] === stamp) continue;
+        closed[cell] = stamp;
+        if (cell === to) return true;
+
         const col = cell % cols;
-        for (const direction of directions) {
+        const row = (cell - col) / cols;
+        const nextG = gScore[cell] + 1;
+        const prev = enteredDir[cell];
+        const cellUsed = avoidUsed ? used[cell] : 0;
+
+        for (let i = 0; i < 4; i++) {
+          const direction = baseOrder[i];
+          if (direction === prev) continue;
           if ((direction === 0 && col === cols - 1) || (direction === 1 && col === 0)) continue;
-          if (avoidUsed && (used[cell] & (1 << direction))) continue;
+          if (cellUsed & (1 << direction)) continue;
           const next = cell + deltas[direction];
-          if (next < 0 || next >= count || blocked[next] || parent[next] >= 0) continue;
+          if (next < 0 || next >= count || blocked[next] || closed[next] === stamp) continue;
+          if (seen[next] === stamp && nextG >= gScore[next]) continue;
+          seen[next] = stamp;
+          gScore[next] = nextG;
           parent[next] = cell;
-          queue[size++] = next;
+          enteredDir[next] = direction;
+          const nextCol = col + (direction === 0 ? 1 : direction === 1 ? -1 : 0);
+          const nextRow = row + (direction === 2 ? 1 : direction === 3 ? -1 : 0);
+          const h = Math.abs(nextCol - toCol) + Math.abs(nextRow - toRow);
+          const b = (nextG + h - f0) >> 1;
+          if (!buckets[b]) buckets[b] = [next];
+          else buckets[b].push(next);
+          if (b < minBucket) minBucket = b;
+        }
+        // Push straight continuation last so LIFO pops it first, keeping traces clean with fewer bends.
+        if (prev < 4) {
+          const direction = prev;
+          if (!((direction === 0 && col === cols - 1) || (direction === 1 && col === 0)) && !(cellUsed & (1 << direction))) {
+            const next = cell + deltas[direction];
+            if (next >= 0 && next < count && !blocked[next] && closed[next] !== stamp) {
+              if (seen[next] !== stamp || nextG < gScore[next]) {
+                seen[next] = stamp;
+                gScore[next] = nextG;
+                parent[next] = cell;
+                enteredDir[next] = direction;
+                const nextCol = col + (direction === 0 ? 1 : direction === 1 ? -1 : 0);
+                const nextRow = row + (direction === 2 ? 1 : direction === 3 ? -1 : 0);
+                const h = Math.abs(nextCol - toCol) + Math.abs(nextRow - toRow);
+                const b = (nextG + h - f0) >> 1;
+                if (!buckets[b]) buckets[b] = [next];
+                else buckets[b].push(next);
+                if (b < minBucket) minBucket = b;
+              }
+            }
+          }
         }
       }
-      return parent[to] >= 0;
+      return false;
     }
 
     return (start, finish) => {

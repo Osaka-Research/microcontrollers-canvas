@@ -28,3 +28,36 @@ test('saved plans survive restarting the cache and only reuse free GPIO', async 
   used.push(['controller', 'D2', 'another', 'signal']);
   assert.deepEqual(restarted.candidates(planCacheKeys(context('new-target', used))), []);
 });
+
+test('Codex remarks log persists every remark to SQLite and JSONL across restarts', async t => {
+  const { readFileSync } = require('node:fs');
+  const { createCodexRemarkLog } = await import('../scripts/pinout-plan-cache.mjs');
+  const dir = mkdtempSync(join(tmpdir(), 'mcc-remarks-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const db = join(dir, 'catalog.sqlite');
+  const jsonl = join(dir, 'codex-remarks.jsonl');
+  const log = createCodexRemarkLog(db, jsonl);
+  log.record({
+    targetId: 'block1', targetType: 'led', targetName: '5mm Red LED',
+    outcome: 'staged', summary: 'Place a 220 ohm resistor in series.',
+    addedParts: ['resistor'], wireCount: 3, circuitTypes: ['esp8266', 'led']
+  });
+  log.record({
+    targetId: 'block2', targetType: 'ultrasonic', targetName: 'HC-SR04',
+    outcome: 'error', summary: '5 V ECHO requires level shifting.',
+    validationErrors: ['5 V ECHO on 3.3 V pin'], circuitTypes: ['esp8266', 'led', 'ultrasonic']
+  });
+
+  const reopened = createCodexRemarkLog(db, jsonl);
+  const all = reopened.list();
+  assert.equal(all.length, 2);
+  assert.equal(all[0].targetType, 'ultrasonic');
+  assert.equal(all[0].outcome, 'error');
+  assert.deepEqual(all[0].validationErrors, ['5 V ECHO on 3.3 V pin']);
+  assert.equal(all[1].outcome, 'staged');
+  assert.equal(reopened.list({ outcome: 'staged' }).length, 1);
+
+  const lines = readFileSync(jsonl, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+  assert.equal(lines.length, 2);
+  assert.equal(lines[0].summary, 'Place a 220 ohm resistor in series.');
+});

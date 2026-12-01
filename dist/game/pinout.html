@@ -7,50 +7,56 @@
   <meta name="description" content="Discover microcontroller pinouts one block at a time.">
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' https:; connect-src 'self'; object-src 'none'; base-uri 'self'">
   <title>Blockcraft Pinout Lab</title>
-  <link rel="stylesheet" href="pinout.css">
+  <link rel="stylesheet" href="pinout.css?v=15">
   <script defer src="../component-registry.js"></script>
-  <script defer src="../model.js"></script>
-  <script defer src="pinout-plan.js"></script>
-  <script defer src="pinout-routing.js"></script>
-  <script defer src="pinout.js"></script>
+  <script defer src="../model.js?v=15"></script>
+  <script defer src="pinout-plan.js?v=15"></script>
+  <script defer src="pinout-routing.js?v=15"></script>
+  <script defer src="pinout.js?v=15"></script>
 </head>
 <body>
   <header class="topbar">
-    <a class="back" href="../index.html">← <span>MCC</span> Canvas</a>
-    <h1>Blockcraft <span>Pinout</span></h1>
+    <a class="back" href="../index.html" aria-label="Back to MCC Canvas" title="Back to MCC Canvas">← <span>Canvas</span></a>
+    <h1 class="sr-only">Blockcraft Pinout</h1>
+    <select id="mission" aria-label="Circuit" disabled><option>Loading…</option></select>
     <div class="controls">
-      <select id="mission" aria-label="Circuit" disabled><option>Loading…</option></select>
+      <details id="buildUses" class="popover">
+        <summary>Uses</summary>
+        <div id="useExamples" class="popover-panel">
+          <figure id="usePreview" hidden>
+            <img id="useImage" alt="">
+            <figcaption>AI-generated circuit concept</figcaption>
+          </figure>
+          <p id="useImageStatus" role="status"></p>
+          <button id="generateUseImage" type="button" hidden>Imagine this circuit</button>
+        </div>
+      </details>
+      <details id="pinDetails" class="popover">
+        <summary>Pins</summary>
+        <div id="detail" class="popover-panel"><p>Click a block or pin to inspect it.</p></div>
+      </details>
+      <button id="saveDiagram" type="button" disabled aria-label="Save diagram locally" title="Save diagram locally">Save</button>
       <button id="reset" type="button" disabled aria-label="Reset circuit" title="Reset circuit">↺</button>
       <button id="aiSettings" type="button" title="AI settings">AI</button>
     </div>
   </header>
   <main id="lab">
-    <section class="hud" aria-label="Workbench status">
+    <div class="stage">
       <div id="progress" role="status">Loading Canvas data…</div>
-      <div class="hud-actions">
-        <details id="buildUses">
-          <summary>Real-world uses</summary>
-          <div id="useExamples">
-            <figure id="usePreview" hidden>
-              <img id="useImage" alt="">
-              <figcaption>AI-generated circuit concept</figcaption>
-            </figure>
-            <p id="useImageStatus" role="status"></p>
-            <button id="generateUseImage" type="button" hidden>Imagine this circuit</button>
+      <section id="viewport" tabindex="0" aria-label="2D pinout canvas. Drag the background to pan, pinch or Ctrl+scroll to zoom.">
+        <div class="scene-sizer" id="sceneSizer">
+          <div class="scene" id="scene">
+            <canvas id="wires" aria-label="Circuit wire diagram"></canvas>
+            <div class="blocks" id="blocks"></div>
           </div>
-        </details>
-        <details id="pinDetails">
-          <summary>Pins &amp; wires</summary>
-          <div id="detail"><p>Click a block or pin to inspect it.</p></div>
-        </details>
+        </div>
+      </section>
+      <div class="zoom-controls" aria-label="Canvas zoom">
+        <button id="zoomOut" type="button" aria-label="Zoom out" title="Zoom out">−</button>
+        <button id="zoomReset" type="button" aria-label="Reset zoom and center" title="Reset zoom and center">100%</button>
+        <button id="zoomIn" type="button" aria-label="Zoom in" title="Zoom in">+</button>
       </div>
-    </section>
-    <section id="viewport" tabindex="0" aria-label="2D pinout canvas. Swipe or drag the background to pan.">
-      <div class="scene" id="scene">
-        <canvas id="wires" aria-label="Circuit wire diagram"></canvas>
-        <div class="blocks" id="blocks"></div>
-      </div>
-    </section>
+    </div>
     <footer class="dock">
       <div class="dock-head">
         <span id="hotbarHint">Click a component to draw its wires.</span>

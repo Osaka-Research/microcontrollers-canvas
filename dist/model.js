@@ -29,6 +29,12 @@ const RobotModel=(()=>{
   if(passiveKinds.has(tk)||(isGroundKind(fk)&&isGroundKind(tk)))return [w.from+':'+w.pin,targetKey(w)].sort().join('|');
   return targetKey(w);
  }
+ function hasConductorPin(n,pin){
+  const def=n&&ComponentRegistry.get(n.type);
+  if(!def?.conductors?.length)return false;
+  const p=def.pins?.[pinIndex(pin)];
+  return Boolean(p&&def.conductors.some(group=>group.includes(p.id)));
+ }
  function accepts(s,source,target,sourcePin,targetPin){
   const sk=kind(s,source,sourcePin),tk=kind(s,target,targetPin);
   if(!sk||!tk)return false;
@@ -37,10 +43,12 @@ const RobotModel=(()=>{
    if(sk==='ground-input'&&tk==='ground')return false;
    return true;
   }
+  if(tk==='passive-signal'&&(sk==='power'||sk==='ground')&&(target.type==='resistor'||!hasConductorPin(target,targetPin)))return true;
   const driver=passiveKinds.get(sk)||sk;
   if(passiveKinds.has(tk))return driver===passiveKinds.get(tk);
   return (driver==='output'&&['input','drive-input'].includes(tk))||
-   (driver==='power'&&['drive-input','power-input'].includes(tk));
+   (driver==='power'&&['drive-input','power-input'].includes(tk))||
+   (driver==='ground'&&tk==='drive-input');
  }
  // Treat each documented conductor as one electrical node, scoped to its component instance.
  function passiveNetwork(s,wires){
@@ -61,8 +69,13 @@ const RobotModel=(()=>{
    const from=contacts.get(w.from+':'+w.pin),to=contacts.get(targetKey(w));
    if(from!==undefined&&to!==undefined){adjacent.get(from).add(to);adjacent.get(to).add(from)}
    else if(to!==undefined){
-    if(!drivers.has(to))drivers.set(to,[]);
-    drivers.get(to).push(w);
+    const fromNode=s.nodes.find(n=>n.id===w.from);
+    const fk=kind(s,fromNode,w.pin);
+    const toNode=s.nodes.find(n=>n.id===w.to);
+    if(!passiveKinds.has(fk)&&!(fk==='ground'&&toNode?.type==='resistor')){
+     if(!drivers.has(to))drivers.set(to,[]);
+     drivers.get(to).push(w);
+    }
    }
   }
   const sources=new Map();
@@ -300,10 +313,28 @@ const RobotModel=(()=>{
     }
    }else if(n.type==='esp8266'){
     const ps=pins(s,n);
+    const hasDivider=pinIdx=>{
+     const incoming=s.wires.find(w=>w.to===n.id&&(w.toPin??0)===pinIdx);
+     if(!incoming||byId.get(incoming.from)?.type!=='resistor')return false;
+     const seen=new Set([incoming.from]),queue=[incoming.from];
+     let grounded=false;
+     while(queue.length){
+      const cur=queue.shift();
+      for(const w of s.wires){
+       const otherId=w.from===cur?w.to:(w.to===cur?w.from:null);
+       if(!otherId)continue;
+       const other=byId.get(otherId);
+       const otherPin=w.from===cur?(w.toPin??0):w.pin;
+       if(other?.type==='resistor'&&!seen.has(otherId)){seen.add(otherId);queue.push(otherId)}
+       if(kind(s,other,otherPin)==='ground')grounded=true;
+      }
+     }
+     return seen.size>=2&&grounded;
+    };
     for(let i=0;i<ps.length;i++){
      if(ps[i].kind!=='input')continue;
      const d=resolve(n,i);
-     if(d&&byId.get(d.from)?.type==='ultrasonic'&&d.pin===2){
+     if(d&&byId.get(d.from)?.type==='ultrasonic'&&d.pin===2&&!hasDivider(i)){
       issues.push({severity:'warning',nodeId:n.id,title:'5 V HC-SR04 ECHO on 3.3 V NodeMCU pin',detail:'HC-SR04 ECHO can reach 5 V while NodeMCU GPIO is 3.3 V and not 5 V tolerant. Use a level shifter or resistor divider on real hardware.'});
       break;
      }

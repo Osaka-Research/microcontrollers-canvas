@@ -2,13 +2,21 @@
 (function (root) {
   'use strict';
 
-  function makeNode(id, type, registry, pack) {
+  function makeNode(id, type, registry, pack, ohms) {
     const def = registry.get(type);
     if (!def || def.enabled === false || type === 'board') throw Error('Part is unavailable in the Canvas catalog.');
     const node = { id, type, x: 0, y: 0, period: 1, modes: Array(['esp8266', 'generic'].includes(def.renderer) || type === 'esp8266' ? def.pins.length : 4).fill('low') };
     if (def.variants?.length) {
       if (pack && !def.variants.some(item => item.id === pack)) throw Error('Codex picked an unknown part variant.');
       node.pack = pack || def.variants.find(item => item.id === 'eneloop4')?.id || def.variants[0].id;
+    }
+    if (ohms !== undefined) {
+      if (type !== 'resistor' || !Number.isFinite(ohms) || ohms < 1 || ohms > 10000000) {
+        throw Error('Codex picked an invalid resistance value.');
+      }
+      node.ohms = ohms;
+    } else if (type === 'resistor') {
+      node.ohms = 220;
     }
     return node;
   }
@@ -22,7 +30,7 @@
     const ids = new Map(project.nodes.map(node => [node.id, node]));
     const additions = plan.parts.map(part => {
       if (!part || !/^support[1-6]$/.test(part.id) || ids.has(part.id)) throw Error('Codex used an invalid support block ID.');
-      const node = makeNode(part.id, part.type, registry, part.pack);
+      const node = makeNode(part.id, part.type, registry, part.pack, part.ohms);
       project.nodes.push(node);
       ids.set(node.id, node);
       return node;
@@ -93,6 +101,15 @@
     if ([...changed].some(key => !addedWires.some(wire => key === wire.from + ':' + wire.pin || key === wire.to + ':' + (wire.toPin ?? 0)))) {
       throw Error('Codex tried to reconfigure a pin outside the new route.');
     }
+    function isAlternatePowerInput(pin, wiredPowerNames) {
+      if (pin.kind !== 'power-input' || !wiredPowerNames.size) return false;
+      const text = `${pin.id || ''} ${pin.name || ''}`;
+      if (/stemma|qwiic|\bqt\d*\b|^qt\d*[_-]/i.test(text)) return true;
+      if (/\b(?:vbat|vbackup|vdd_b|vb|rtc|backup|aref|vref)\b/i.test(text)) return true;
+      const normalized = String(pin.name || pin.id || '').replace(/\s*\([^)]*\)/g, '').replace(/^\d+\s+/, '').trim().toLowerCase();
+      return Boolean(normalized && wiredPowerNames.has(normalized));
+    }
+
     const affected = new Set([target, ...additions.map(node => node.id)]);
     for (const id of affected) {
       const pins = model.pins(project, ids.get(id));
@@ -100,7 +117,14 @@
         (wire.from === id && wire.pin === pin) || (wire.to === id && (wire.toPin ?? 0) === pin));
       const grounds = pins.flatMap((pin, index) => pin.kind === 'ground-input' && !pin.optional ? [index] : []);
       if (grounds.length && !grounds.some(attached)) throw Error('Codex left a part without a ground return.');
-      const unpowered = pins.find((pin, index) => !pin.optional && ['power-input', 'drive-input'].includes(pin.kind) && !attached(index));
+      const wiredPowerNames = new Set(
+        pins.flatMap((pin, index) => pin.kind === 'power-input' && attached(index)
+          ? [String(pin.name || pin.id || '').replace(/\s*\([^)]*\)/g, '').replace(/^\d+\s+/, '').trim().toLowerCase()]
+          : [])
+      );
+      const unpowered = pins.find((pin, index) =>
+        !pin.optional && ['power-input', 'drive-input'].includes(pin.kind) &&
+        !attached(index) && !isAlternatePowerInput(pin, wiredPowerNames));
       if (unpowered) throw Error(`Required terminal ${id}.${unpowered.id} (${unpowered.kind}) is unwired.`);
     }
     if (!model.valid(project)) throw Error('The new route did not pass Canvas circuit validation.');

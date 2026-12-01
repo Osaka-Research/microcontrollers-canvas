@@ -10,6 +10,7 @@
   const hotbar = $('hotbar');
   const blocks = $('blocks');
   const surface = $('scene');
+  const sceneSizer = $('sceneSizer');
   const viewport = $('viewport');
   const canvas = $('wires');
   const pen = canvas.getContext('2d');
@@ -17,9 +18,17 @@
   const workbench = 'codex';
   const starterTypes = ['led', 'servo', 'motor', 'ultrasonic', 'pushbutton', 'motorDriver', 'battery', 'resistor'];
   const wireColors = { signal: '#ffca6c', power: '#ff8a7d', ground: '#82cffa' };
+  const uniqueWirePalette = ['#ff4fd8', '#22f5e6', '#a6ff3d', '#c084fc', '#ff7b29', '#38f9a5', '#ff6b9d', '#f5f240', '#70a1ff', '#00e5ff'];
+  const MIN_ZOOM = 0.55;
+  const MAX_ZOOM = 1.65;
   let catalog = [];
   let demos = [];
   let missions = new Map();
+  let savedDiagrams = new Map();
+  let initialAutosave = null;
+  let autosaveTimer = 0;
+  const AUTOSAVE_KEY = 'mcc-blockcraft-pinout-autosave-v1';
+  const SAVED_LIST_KEY = 'mcc-blockcraft-pinout-saved-v1';
   let project;
   let mission;
   let selection;
@@ -35,6 +44,7 @@
   let catalogRefresh = null;
   let starterDefinitions = new Map();
   let missing = null;
+  let boardSuggestion = null;
   let lookup = null;
   let message = '';
   let revealed = new Set();
@@ -47,14 +57,41 @@
   const gutterMinimums = [0, 0, 0];
   const pads = new Map();
   const cards = new Map();
+  const pinControls = new Map();
+  const cardRecords = new Map();
+  const assignedBanks = new Map();
+  const nodeRemarks = new Map();
+  let bankEls = [];
   const positions = new Map();
   const useImages = new WeakMap();
   let useImageRequest = null;
   const transforms = new WeakMap();
   let drag = null;
+  let dragFrame = 0;
   let clickAfterDrag = null;
   let pan = null;
+  let panFrame = 0;
+  let inertiaFrame = 0;
+  let zoom = 1;
+  let zoomAnimFrame = 0;
+  const activeTouches = new Map();
+  let pinch = null;
   let viewWidth = 0;
+  let viewHeight = 0;
+  let canvasPixelWidth = 0;
+  let canvasPixelHeight = 0;
+  let canvasLogicalWidth = 0;
+  let canvasLogicalHeight = 0;
+  let canvasScale = 1;
+  let renderedPaths = [];
+  let animFrame = 0;
+  const wireAnimations = new WeakMap();
+  const snakeBursts = new WeakMap();
+  const wireCustomColors = new Map();
+  let wireColorCursor = 0;
+  let wireTap = null;
+  let longPress = null;
+  let activeMenu = null;
 
   function element(tag, text, className) {
     const el = document.createElement(tag);
@@ -71,15 +108,23 @@
     return el;
   }
 
+  function formatOhms(ohms) {
+    if (!Number.isFinite(ohms)) return '';
+    if (ohms >= 1000000) return Number((ohms / 1000000).toPrecision(3)) + ' MΩ';
+    if (ohms >= 1000) return Number((ohms / 1000).toPrecision(3)) + ' kΩ';
+    return Number(ohms.toPrecision(3)) + ' Ω';
+  }
+
   function caption(node, short = false) {
     const def = registry.get(node.type);
+    if (node.type === 'resistor' && Number.isFinite(node.ohms)) return formatOhms(node.ohms) + ' Resistor';
     const variant = def?.variants?.find(item => item.id === node.pack);
     return variant?.name || (short ? def?.label : def?.name) || def?.name || node.type;
   }
 
   function titleFor(node) {
     const label = caption(node, true);
-    const peers = project.nodes.filter(item => item.type === node.type && item.pack === node.pack);
+    const peers = project.nodes.filter(item => item.type === node.type && item.pack === node.pack && item.ohms === node.ohms);
     return peers.length > 1 ? label + ' ' + (peers.findIndex(item => item.id === node.id) + 1) : label;
   }
 
@@ -137,8 +182,33 @@
     return project.wires.filter(wire => matches(wire.from, wire.pin) || matches(wire.to, wire.toPin ?? 0));
   }
 
+  function queueWireSnakes(wires, originNode) {
+    if (!wires.length) return;
+    const now = performance.now();
+    let freshIndex = 0;
+    let burstIndex = 0;
+    for (const wire of wires) {
+      const reverse = Boolean(originNode && wire.to === originNode && wire.from !== originNode);
+      if (!wireAnimations.has(wire)) {
+        wireAnimations.set(wire, { start: now + freshIndex * 90, reverse });
+        freshIndex++;
+      } else {
+        snakeBursts.set(wire, { start: now + burstIndex * 55, reverse });
+        burstIndex++;
+      }
+    }
+  }
+
   function reveal(id, pin) {
-    for (const wire of wiresFor(id, pin)) revealed.add(wire);
+    const matched = wiresFor(id, pin);
+    const newlyAdded = [];
+    for (const wire of matched) {
+      if (!revealed.has(wire)) {
+        revealed.add(wire);
+        newlyAdded.push(wire);
+      }
+    }
+    queueWireSnakes(newlyAdded.length ? newlyAdded : matched, id);
   }
 
   function choose(id, pin, ask = true) {
@@ -148,7 +218,10 @@
     message = '';
     reveal(id, pin);
     updateView();
-    if (pin !== undefined) $('pinDetails').open = true;
+    if (pin !== undefined) {
+      $('buildUses').open = false;
+      $('pinDetails').open = true;
+    }
     if (mission !== workbench || !ask || pin !== undefined || wiresFor(id).length || id === project.nodes[0].id) return;
     if (proposal || waiting) return;
     void requestPinout(id);
@@ -175,8 +248,13 @@
     project.nodes.push(node);
     const adjustable = registry.get(type)?.adjustableOutput;
     choose(id, undefined, !adjustable);
-    if (adjustable) $('pinDetails').open = true;
-    blocks.querySelector('[data-node="' + id + '"]')?.scrollIntoView({ block: 'nearest' });
+    if (adjustable) {
+      $('buildUses').open = false;
+      $('pinDetails').open = true;
+    }
+    const added = cards.get(id);
+    if (added) added.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'smooth' });
+    scheduleAutosave();
   }
 
   function slot(node, label, action, badge = '') {
@@ -204,9 +282,21 @@
       const next = proposal?.result.additions[proposal.approved];
       const query = $('partSearch').value.trim().toLowerCase();
       const found = lookup?.part;
-      const version = JSON.stringify([query, next?.id, next?.type, found?.id]);
+      const rec = activeBoardRecommendation();
+      const swapDef = rec ? registry.get(rec.boardId) : null;
+      const version = JSON.stringify([query, next?.id, next?.type, found?.id, swapDef?.id, rec?.targetId || '']);
       if (hotbarVersion === version) return;
       hotbarVersion = version;
+      if (swapDef) {
+        const swapSlot = slot(
+          { type: swapDef.id },
+          swapDef.label || swapDef.name,
+          () => swapMainBoard(swapDef.id, { autoWireTarget: rec?.targetId || null }),
+          'SWAP BOARD'
+        );
+        if (rec?.reason) swapSlot.title = 'Swap main board: ' + rec.reason;
+        items.push(swapSlot);
+      }
       if (next) items.push(slot(next, caption(next, true), acceptSupport, 'ADD NEXT'));
       if (found) items.push(slot({ type: found.id }, found.label || found.name, useFoundPart, 'SCRAPED PART'));
       for (const def of matchingParts(query)) {
@@ -219,7 +309,7 @@
     }
     if (!items.length) items.push(element('p', 'No matching blocks.'));
     hotbar.replaceChildren(...items);
-    hotbar.scrollLeft = proposal || lookup?.part ? 0 : scroll;
+    hotbar.scrollLeft = proposal || lookup?.part || activeBoardRecommendation() ? 0 : scroll;
   }
 
   function pinSide(pin, index, total, singleSide = 0) {
@@ -234,13 +324,23 @@
     const pins = model.pins(circuit, controller);
     const surrounding = new Set(nodes.slice(1).map(node => node.id));
     const placement = new Map([[controller.id, 1]]);
+    const counts = [0, 0, 0];
+    function assign(id, bank) {
+      placement.set(id, bank);
+      assignedBanks.set(id, bank);
+      counts[bank]++;
+    }
+    // Keep already-mounted blocks in their current bank so adding a part never reshuffles the board.
+    for (const id of surrounding) {
+      if (assignedBanks.has(id)) assign(id, assignedBanks.get(id));
+    }
     const sideVotes = new Map();
     const neighbors = new Map();
     for (const wire of circuit.wires) {
       const fromController = wire.from === controller.id;
       if (fromController || wire.to === controller.id) {
         const id = fromController ? wire.to : wire.from;
-        if (!surrounding.has(id)) continue;
+        if (!surrounding.has(id) || placement.has(id)) continue;
         const index = fromController ? wire.pin : wire.toPin ?? 0;
         const pin = pins[index];
         if (!pin) continue;
@@ -254,12 +354,7 @@
         }
       }
     }
-    const counts = [0, 0, 0];
-    function assign(id, bank) {
-      placement.set(id, bank);
-      counts[bank]++;
-    }
-    for (const [id, votes] of sideVotes) if (votes) assign(id, votes > 0 ? 2 : 0);
+    for (const [id, votes] of sideVotes) if (votes && !placement.has(id)) assign(id, votes > 0 ? 2 : 0);
     for (const [id, bank] of placement) {
       for (const neighbor of neighbors.get(id) || []) {
         if (!placement.has(neighbor)) assign(neighbor, bank);
@@ -271,67 +366,7 @@
     return placement;
   }
 
-  function renderScene() {
-    const centered = mission === workbench;
-    const banks = Array.from({ length: centered ? 3 : 2 }, () => element('div', '', 'bank'));
-    const nodes = [...project.nodes, ...(proposal?.result.additions.slice(0, proposal.approved) || [])];
-    const placement = centered ? workbenchBanks(nodes) : null;
-    pads.clear();
-    cards.clear();
-    const wired = new Set([...revealed].flatMap(wire => [wire.from + ':' + wire.pin, wire.to + ':' + (wire.toPin ?? 0)]));
-    nodes.forEach((node, index) => {
-      const bank = placement?.get(node.id) ?? index % 2;
-      const staged = index >= project.nodes.length;
-      const card = element('article', '', 'block');
-      card.dataset.node = node.id;
-      card.dataset.shape = shape(node);
-      cards.set(node.id, card);
-      card.classList.toggle('movable', !staged);
-      card.classList.toggle('selected', node.id === selection);
-      card.classList.toggle('staged', staged);
-      const label = staged ? caption(node, true) : titleFor(node);
-      const header = button(label, 'block-title', () => choose(node.id));
-      header.disabled = staged;
-      header.title = 'Drag to move or use arrow keys';
-      header.setAttribute('aria-label', 'Select or move ' + label);
-      card.append(header);
-      const picture = element('button', '', 'block-main');
-      picture.type = 'button';
-      picture.disabled = staged;
-      picture.title = label;
-      picture.setAttribute('aria-label', 'Select ' + label);
-      picture.setAttribute('aria-pressed', String(node.id === selection));
-      picture.addEventListener('click', () => choose(node.id));
-      picture.append(partArt(node));
-      const pins = model.pins(project, node);
-      const rails = [element('div', '', 'rail left'), element('div', '', 'rail right')];
-      const rows = element('div', '', 'rails');
-      const entries = pins.map((pin, index) => ({ pin, index }));
-      entries.sort((a, b) => (a.pin.position ?? a.index) - (b.pin.position ?? b.index));
-      const nodePads = [];
-      for (const entry of entries) {
-        const { pin, index } = entry;
-        const side = pinSide(pin, index, pins.length, Number(bank === 0));
-        const label = pin.gpio == null ? pin.name : pin.name + ' · GPIO' + pin.gpio;
-        const control = button(pin.name, 'pin ' + colorOf(pin), () => choose(node.id, index));
-        control.disabled = staged;
-        control.title = label + (pin.note ? ' · ' + pin.note : '');
-        control.setAttribute('aria-label', caption(node) + ', ' + label + (pin.id !== pin.name ? ' (' + pin.id + ')' : ''));
-        control.lastChild.className = 'pin-name';
-        const pad = element('i');
-        control.prepend(pad);
-        control.classList.toggle('wired', !staged && wired.has(node.id + ':' + index));
-        control.classList.toggle('reserved', pin.kind === 'reserved');
-        control.classList.toggle('active', node.id === selection && index === selectedPin);
-        rails[side].append(control);
-        nodePads[index] = { pad, card, bank, side, lane: bank + side };
-      }
-      pads.set(node.id, nodePads);
-      rows.append(rails[0], picture, rails[1]);
-      card.append(rows);
-      banks[bank].append(card);
-    });
-    blocks.replaceChildren(...banks);
+  function rebuildRoutes(centered) {
     routes = [];
     const branches = new Map();
     for (const wire of revealed) {
@@ -351,10 +386,145 @@
         endpoint.branch = (index - (endpoints.length - 1) / 2) * step;
       });
     }
+    for (const card of cards.values()) card.style.marginBlockStart = '';
     const crossings = centered ? new Map() : planCrossings(routes);
     surface.style.setProperty('--wire-top', (crossings.get(null) || 0) * pitch + 'px');
     for (const [card, count] of crossings) {
       if (card) card.style.marginBlockStart = (2 * count + 1) * pitch + 'px';
+    }
+  }
+
+  function buildCardRecord(node, bank, staged, wired, animateIn) {
+    const card = element('article', '', animateIn ? 'block block-enter' : 'block');
+    card.dataset.node = node.id;
+    card.dataset.shape = shape(node);
+    card.classList.toggle('movable', !staged);
+    card.classList.toggle('selected', node.id === selection);
+    card.classList.toggle('staged', staged);
+    const label = staged ? caption(node, true) : titleFor(node);
+    const header = button(label, 'block-title', () => choose(node.id));
+    header.disabled = staged;
+    header.title = 'Drag to move or use arrow keys';
+    header.setAttribute('aria-label', 'Select or move ' + label);
+    card.append(header);
+    const picture = element('button', '', 'block-main');
+    picture.type = 'button';
+    picture.disabled = staged;
+    picture.title = label;
+    picture.setAttribute('aria-label', 'Select ' + label);
+    picture.setAttribute('aria-pressed', String(node.id === selection));
+    picture.addEventListener('click', () => choose(node.id));
+    picture.append(partArt(node));
+    const pins = model.pins(project, node);
+    const rails = [element('div', '', 'rail left'), element('div', '', 'rail right')];
+    const rows = element('div', '', 'rails');
+    const entries = pins.map((pin, idx) => ({ pin, index: idx }));
+    entries.sort((a, b) => (a.pin.position ?? a.index) - (b.pin.position ?? b.index));
+    const nodePads = [];
+    const nodeControls = [];
+    for (const entry of entries) {
+      const { pin, index: pinIndex } = entry;
+      const side = pinSide(pin, pinIndex, pins.length, Number(bank === 0));
+      const pinLabel = pin.gpio == null ? pin.name : pin.name + ' · GPIO' + pin.gpio;
+      const control = button(pin.name, 'pin ' + colorOf(pin), () => choose(node.id, pinIndex));
+      control.disabled = staged;
+      control.title = pinLabel + (pin.note ? ' · ' + pin.note : '');
+      control.setAttribute('aria-label', caption(node) + ', ' + pinLabel + (pin.id !== pin.name ? ' (' + pin.id + ')' : ''));
+      control.lastChild.className = 'pin-name';
+      const pad = element('i');
+      control.prepend(pad);
+      control.classList.toggle('wired', !staged && wired.has(node.id + ':' + pinIndex));
+      control.classList.toggle('reserved', pin.kind === 'reserved');
+      control.classList.toggle('active', node.id === selection && pinIndex === selectedPin);
+      rails[side].append(control);
+      nodePads[pinIndex] = { pad, card, bank, side, lane: bank + side };
+      nodeControls[pinIndex] = control;
+    }
+    rows.append(rails[0], picture, rails[1]);
+    card.append(rows);
+    return { card, bank, header, picture, nodePads, nodeControls };
+  }
+
+  function updateCardRecord(record, node, staged, wired) {
+    const { card, header, picture, nodeControls } = record;
+    const isSelected = node.id === selection;
+    const label = staged ? caption(node, true) : titleFor(node);
+    card.classList.toggle('movable', !staged);
+    card.classList.toggle('staged', staged);
+    card.classList.toggle('selected', isSelected);
+    header.disabled = staged;
+    if (header.firstChild && header.firstChild.textContent !== label) header.firstChild.textContent = label;
+    header.setAttribute('aria-label', 'Select or move ' + label);
+    picture.disabled = staged;
+    picture.title = label;
+    picture.setAttribute('aria-label', 'Select ' + label);
+    picture.setAttribute('aria-pressed', String(isSelected));
+    for (let pinIndex = 0; pinIndex < nodeControls.length; pinIndex++) {
+      const control = nodeControls[pinIndex];
+      if (!control) continue;
+      control.disabled = staged;
+      control.classList.toggle('wired', !staged && wired.has(node.id + ':' + pinIndex));
+      control.classList.toggle('active', isSelected && pinIndex === selectedPin);
+    }
+  }
+
+  function renderScene() {
+    const centered = mission === workbench;
+    const bankCount = centered ? 3 : 2;
+    const hadMountedCards = cardRecords.size > 0;
+    if (bankEls.length !== bankCount) {
+      bankEls = Array.from({ length: bankCount }, () => element('div', '', 'bank'));
+      blocks.replaceChildren(...bankEls);
+      cardRecords.clear();
+      cards.clear();
+      pads.clear();
+      pinControls.clear();
+    }
+
+    const nodes = [...project.nodes, ...(proposal?.result.additions.slice(0, proposal.approved) || [])];
+    const placement = centered ? workbenchBanks(nodes) : null;
+    const wired = new Set([...revealed].flatMap(wire => [wire.from + ':' + wire.pin, wire.to + ':' + (wire.toPin ?? 0)]));
+    const activeIds = new Set(nodes.map(node => node.id));
+
+    // Remove only cards that are no longer in the circuit.
+    for (const [id, record] of cardRecords) {
+      if (activeIds.has(id)) continue;
+      record.card.remove();
+      cardRecords.delete(id);
+      cards.delete(id);
+      pads.delete(id);
+      pinControls.delete(id);
+      assignedBanks.delete(id);
+    }
+
+    let structureChanged = false;
+    nodes.forEach((node, index) => {
+      const bank = placement?.get(node.id) ?? index % 2;
+      const staged = index >= project.nodes.length;
+      const key = JSON.stringify([node.type, node.pack || '', bank, node.pinDirections || null]);
+      const existing = cardRecords.get(node.id);
+      if (existing && existing.key === key) {
+        updateCardRecord(existing, node, staged, wired);
+        return;
+      }
+      structureChanged = true;
+      const record = buildCardRecord(node, bank, staged, wired, hadMountedCards && !existing);
+      record.key = key;
+      if (existing) {
+        existing.card.replaceWith(record.card);
+      } else {
+        bankEls[bank].append(record.card);
+      }
+      cardRecords.set(node.id, record);
+      cards.set(node.id, record.card);
+      pads.set(node.id, record.nodePads);
+      pinControls.set(node.id, record.nodeControls);
+    });
+
+    rebuildRoutes(centered);
+    if (structureChanged) {
+      syncSceneScale();
+      applySavedPositions();
     }
     scheduleDraw();
   }
@@ -381,28 +551,88 @@
     }
     details.append(element('h3', caption(node)));
     const def = registry.get(node.type);
-    if (mission === workbench && def?.adjustableOutput && selectedPin === undefined) {
-      const voltage = element('select');
-      voltage.setAttribute('aria-label', 'Output voltage');
-      for (const variant of def.variants) {
-        const option = element('option', variant.voltage);
-        option.value = variant.id;
-        voltage.append(option);
+    if (mission === workbench && selectedPin === undefined) {
+      if (node.id === project.nodes[0]?.id) {
+        const boards = controllerBoards();
+        if (boards.length > 1) {
+          const boardPicker = element('select');
+          boardPicker.setAttribute('aria-label', 'Main board');
+          for (const board of boards) {
+            const option = element('option', board.label || board.name);
+            option.value = board.id;
+            boardPicker.append(option);
+          }
+          boardPicker.value = node.type;
+          boardPicker.disabled = Boolean(waiting || proposal);
+          boardPicker.addEventListener('change', () => {
+            if (waiting || proposal || boardPicker.value === project.nodes[0]?.type) return;
+            swapMainBoard(boardPicker.value);
+          });
+          details.append(boardPicker);
+        }
+      } else if (isControllerBoard(def) && node.type !== project.nodes[0]?.type) {
+        const promote = button('Use as main board', '', () => swapMainBoard(node.type, { removeNodeId: node.id }));
+        promote.disabled = Boolean(waiting || proposal);
+        details.append(promote);
       }
-      voltage.value = node.pack;
-      const locked = Boolean(waiting || proposal || wiresFor(node.id).length);
-      voltage.disabled = locked;
-      const draw = button('Draw pinout', '', () => void requestPinout(node.id));
-      draw.disabled = locked;
-      voltage.addEventListener('change', () => {
-        if (waiting || proposal || wiresFor(node.id).length) return;
-        node.pack = voltage.value;
+      const rec = activeBoardRecommendation();
+      if (rec && (node.id === project.nodes[0]?.id || rec.targetId === node.id)) {
+        const swapDef = registry.get(rec.boardId);
+        if (swapDef) {
+          if (rec.reason) details.append(element('p', 'Recommended board: ' + rec.reason));
+          const swapBtn = button('Swap main board to ' + (swapDef.label || swapDef.name), '', () =>
+            swapMainBoard(swapDef.id, { autoWireTarget: rec.targetId || null }));
+          swapBtn.disabled = Boolean(waiting || proposal);
+          details.append(swapBtn);
+        }
+      }
+    }
+    if (mission === workbench && node.type === 'resistor' && selectedPin === undefined) {
+      const ohmsInput = element('input');
+      ohmsInput.type = 'number';
+      ohmsInput.min = '1';
+      ohmsInput.max = '10000000';
+      ohmsInput.step = 'any';
+      ohmsInput.value = String(node.ohms ?? 220);
+      ohmsInput.setAttribute('aria-label', 'Resistance in ohms');
+      ohmsInput.placeholder = 'Ohms (e.g. 560)';
+      ohmsInput.disabled = Boolean(waiting || proposal);
+      ohmsInput.addEventListener('change', () => {
+        const value = Number(ohmsInput.value);
+        if (!Number.isFinite(value) || value < 1 || value > 10000000) return;
+        node.ohms = value;
         updateView();
+        scheduleAutosave();
       });
-      details.append(voltage, draw);
+      details.append(ohmsInput);
+    } else if (mission === workbench && def?.variants?.length > 1 && selectedPin === undefined) {
+      const picker = element('select');
+      picker.setAttribute('aria-label', def.adjustableOutput ? 'Output voltage' : 'Variant');
+      for (const variant of def.variants) {
+        const option = element('option', def.adjustableOutput ? variant.voltage : (variant.name || variant.voltage || variant.id));
+        option.value = variant.id;
+        picker.append(option);
+      }
+      picker.value = node.pack || def.variants[0].id;
+      const locked = Boolean(waiting || proposal || wiresFor(node.id).length);
+      picker.disabled = locked;
+      picker.addEventListener('change', () => {
+        if (waiting || proposal || wiresFor(node.id).length) return;
+        node.pack = picker.value;
+        updateView();
+        scheduleAutosave();
+      });
+      if (def.adjustableOutput) {
+        const draw = button('Draw pinout', '', () => void requestPinout(node.id));
+        draw.disabled = locked;
+        details.append(picker, draw);
+      } else {
+        details.append(picker);
+      }
     }
     const pin = model.pins(project, node)[selectedPin];
-    if (proposal?.target === node.id) details.append(element('p', proposal.summary));
+    const savedRemark = proposal?.target === node.id ? proposal.summary : nodeRemarks.get(node.id);
+    if (savedRemark) details.append(element('p', 'Codex: ' + savedRemark));
     if (pin) {
       details.append(element('p', pinDescription(node, selectedPin) + ' · ' + pin.kind));
       if (pin.note) details.append(element('p', pin.note));
@@ -434,11 +664,24 @@
     const tally = revealed.size + (revealed.size === 1 ? ' wire' : ' wires');
     const complete = mission !== workbench && revealed.size === project.wires.length;
     let text = complete ? 'Circuit complete · ' + tally : revealed.size + ' / ' + project.wires.length + ' wires found';
-    if (mission === workbench) text = revealed.size ? tally + ' drawn' : 'Click a bottom block to ask Codex for its pinout.';
+    if (mission === workbench) {
+      const onlyStarterPower = project.nodes.length === 2 && project.nodes[1]?.id === 'power';
+      const boardName = caption(project.nodes[0], true);
+      text = onlyStarterPower
+        ? boardName + ' powered · Tap a part below to add it'
+        : revealed.size ? tally + ' drawn' : 'Tap a part below to wire its pinout';
+    }
     if (waiting) text = 'Codex is finding pins for ' + caption(project.nodes.find(node => node.id === waiting.id), true) + '…';
     if (proposal) {
       const next = proposal.result.additions[proposal.approved];
       text = caption(next, true) + (proposal.summary ? ' · ' + proposal.summary : ' · Add from the first slot.');
+    }
+    const rec = activeBoardRecommendation();
+    if (rec && !proposal && !waiting) {
+      const swapDef = registry.get(rec.boardId);
+      if (swapDef && (boardSuggestion || !message)) {
+        text = 'Recommended board: ' + (swapDef.label || swapDef.name) + ' · ' + rec.reason;
+      }
     }
     const part = missingComponent();
     progress.textContent = part?.reason ? 'Part needed' : message || text;
@@ -457,7 +700,8 @@
         $(id).href = url.href;
       }
     }
-    const hint = proposal ? 'Required block highlighted in the first slot'
+    const hint = rec ? 'Recommended main board: tap SWAP BOARD in the first slot'
+      : proposal ? 'Required block highlighted in the first slot'
       : lookup?.part ? 'Tap the first block to use the catalog match'
       : scraping ? 'Supplier scraper is processing your link…'
       : lookup?.message ? lookup.message
@@ -527,23 +771,141 @@
   }
 
   function scheduleDraw() {
-    if (!frame) frame = requestAnimationFrame(drawWires);
+    if (!frame) frame = requestAnimationFrame(() => drawWires(false));
+  }
+
+  function syncSceneScale() {
+    surface.style.transform = zoom === 1 ? '' : `scale(${zoom})`;
+    const width = surface.offsetWidth;
+    const height = surface.offsetHeight;
+    if (width && height) {
+      sceneSizer.style.width = Math.ceil(width * zoom) + 'px';
+      sceneSizer.style.height = Math.ceil(height * zoom) + 'px';
+    }
+    const label = $('zoomReset');
+    if (label) label.textContent = Math.round(zoom * 100) + '%';
+  }
+
+  function cancelZoomAnimation() {
+    if (zoomAnimFrame) {
+      cancelAnimationFrame(zoomAnimFrame);
+      zoomAnimFrame = 0;
+    }
+  }
+
+  function cancelPanInertia() {
+    if (inertiaFrame) {
+      cancelAnimationFrame(inertiaFrame);
+      inertiaFrame = 0;
+    }
+  }
+
+  function setZoomAt(nextZoom, clientX, clientY) {
+    const clamped = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, nextZoom));
+    if (Math.abs(clamped - zoom) < 0.001) return;
+    const view = viewport.getBoundingClientRect();
+    const relX = (clientX ?? (view.left + view.width / 2)) - view.left;
+    const relY = (clientY ?? (view.top + view.height / 2)) - view.top;
+    const anchorX = (viewport.scrollLeft + relX) / zoom;
+    const anchorY = (viewport.scrollTop + relY) / zoom;
+    zoom = clamped;
+    syncSceneScale();
+    viewport.scrollLeft = Math.max(0, anchorX * zoom - relX);
+    viewport.scrollTop = Math.max(0, anchorY * zoom - relY);
+    scheduleDraw();
+  }
+
+  function centerView(smooth = false) {
+    const targetLeft = mission === workbench
+      ? Math.max(0, (viewport.scrollWidth - viewport.clientWidth) / 2)
+      : Math.max(0, ((blocks.offsetLeft + blocks.offsetWidth / 2) * zoom) - viewport.clientWidth / 2);
+    const targetTop = Math.max(0, Math.min(
+      Math.max(0, viewport.scrollHeight - viewport.clientHeight),
+      (blocks.offsetTop * zoom) - 18
+    ));
+    if (smooth && typeof viewport.scrollTo === 'function') {
+      viewport.scrollTo({ left: targetLeft, top: targetTop, behavior: 'smooth' });
+    } else {
+      viewport.scrollLeft = targetLeft;
+      viewport.scrollTop = targetTop;
+    }
+  }
+
+  function animateZoomTo(targetZoom, recenter = false) {
+    cancelZoomAnimation();
+    cancelPanInertia();
+    const startZoom = zoom;
+    const clamped = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, targetZoom));
+    if (Math.abs(clamped - startZoom) < 0.001) {
+      if (recenter) centerView(true);
+      return;
+    }
+    const start = performance.now();
+    const duration = 160;
+    function step(now) {
+      const t = Math.min(1, (now - start) / duration);
+      const eased = 1 - Math.pow(1 - t, 3);
+      setZoomAt(startZoom + (clamped - startZoom) * eased);
+      if (t < 1) {
+        zoomAnimFrame = requestAnimationFrame(step);
+      } else {
+        zoomAnimFrame = 0;
+        if (recenter) centerView(true);
+      }
+    }
+    zoomAnimFrame = requestAnimationFrame(step);
   }
 
   function placeCard(card, point) {
+    const width = surface.offsetWidth;
+    const height = surface.offsetHeight;
+    if (!width || !height) return;
     const scene = surface.getBoundingClientRect();
     const box = card.getBoundingClientRect();
     const previous = transforms.get(card) || { x: 0, y: 0 };
     const inset = clearance + 5;
-    const x = Math.max(inset, Math.min(point.x, scene.width - box.width - inset));
-    const y = Math.max(inset, Math.min(point.y, scene.height - box.height - inset));
-    const dx = x - (box.left - scene.left) + previous.x;
-    const dy = y - (box.top - scene.top) + previous.y;
-    if (dx !== previous.x || dy !== previous.y) {
-      card.style.transform = `translate(${dx}px, ${dy}px)`;
+    const cardW = box.width / zoom;
+    const cardH = box.height / zoom;
+    const x = Math.max(inset, Math.min(point.x, width - cardW - inset));
+    const y = Math.max(inset, Math.min(point.y, height - cardH - inset));
+    const dx = x - (box.left - scene.left) / zoom + previous.x;
+    const dy = y - (box.top - scene.top) / zoom + previous.y;
+    if (Math.abs(dx - previous.x) > 0.01 || Math.abs(dy - previous.y) > 0.01) {
+      card.style.transform = `translate3d(${dx}px, ${dy}px, 0)`;
       transforms.set(card, { x: dx, y: dy });
     }
     card.classList.add('moved');
+  }
+
+  function applySavedPositions() {
+    if (!positions.size) return;
+    const width = surface.offsetWidth;
+    const height = surface.offsetHeight;
+    if (!width || !height) return;
+    const scene = surface.getBoundingClientRect();
+    const inset = clearance + 5;
+    // Batch all layout reads before any transform writes to prevent layout thrashing.
+    const updates = [];
+    for (const [id, point] of positions) {
+      const card = cards.get(id);
+      if (!card) continue;
+      const box = card.getBoundingClientRect();
+      const previous = transforms.get(card) || { x: 0, y: 0 };
+      const cardW = box.width / zoom;
+      const cardH = box.height / zoom;
+      const x = Math.max(inset, Math.min(point.x, width - cardW - inset));
+      const y = Math.max(inset, Math.min(point.y, height - cardH - inset));
+      const dx = x - (box.left - scene.left) / zoom + previous.x;
+      const dy = y - (box.top - scene.top) / zoom + previous.y;
+      updates.push({ card, dx, dy, previous });
+    }
+    for (const { card, dx, dy, previous } of updates) {
+      if (Math.abs(dx - previous.x) > 0.01 || Math.abs(dy - previous.y) > 0.01) {
+        card.style.transform = `translate3d(${dx}px, ${dy}px, 0)`;
+        transforms.set(card, { x: dx, y: dy });
+      }
+      card.classList.add('moved');
+    }
   }
 
   function movableCard(event) {
@@ -551,49 +913,419 @@
     return handle?.closest('.block.movable');
   }
 
+  function runDragFrame(now) {
+    dragFrame = 0;
+    if (!drag || !drag.moving) return;
+    const card = cards.get(drag.node);
+    if (!card) return;
+
+    const dt = drag.lastFrame ? Math.min(48, now - drag.lastFrame) : 16.67;
+    drag.lastFrame = now;
+    const view = viewport.getBoundingClientRect();
+    const edgeZone = 44;
+    const edgeVelocity = (point, low, high) => {
+      if (point > high - edgeZone) return Math.min(1, (point - (high - edgeZone)) / edgeZone) * 14;
+      if (point < low + edgeZone) return -Math.min(1, ((low + edgeZone) - point) / edgeZone) * 14;
+      return 0;
+    };
+    const scrollX = edgeVelocity(drag.clientX, view.left, view.right) * (dt / 16.67);
+    const scrollY = edgeVelocity(drag.clientY, view.top, view.bottom) * (dt / 16.67);
+    let autoScrolled = false;
+    if (scrollX) {
+      const prev = viewport.scrollLeft;
+      viewport.scrollLeft += scrollX;
+      if (viewport.scrollLeft !== prev) autoScrolled = true;
+    }
+    if (scrollY) {
+      const prev = viewport.scrollTop;
+      viewport.scrollTop += scrollY;
+      if (viewport.scrollTop !== prev) autoScrolled = true;
+    }
+
+    const scene = surface.getBoundingClientRect();
+    const inset = clearance + 5;
+    const rawX = (drag.clientX - scene.left) / zoom - drag.offsetX;
+    const rawY = (drag.clientY - scene.top) / zoom - drag.offsetY;
+    const x = Math.max(inset, Math.min(rawX, drag.sceneWidth - drag.cardW - inset));
+    const y = Math.max(inset, Math.min(rawY, drag.sceneHeight - drag.cardH - inset));
+    const dx = x - drag.baseLeft;
+    const dy = y - drag.baseTop;
+    positions.set(drag.node, { x, y });
+    card.style.transform = `translate3d(${dx}px, ${dy}px, 0)`;
+    transforms.set(card, { x: dx, y: dy });
+    card.classList.add('moved');
+
+    // Redraw wires in the exact same frame so card and traces stay locked 1:1.
+    if (frame) {
+      cancelAnimationFrame(frame);
+      frame = 0;
+    }
+    drawWires(true);
+
+    if (autoScrolled) {
+      dragFrame = requestAnimationFrame(runDragFrame);
+    }
+  }
+
+  function scheduleDragFrame() {
+    if (!dragFrame) dragFrame = requestAnimationFrame(runDragFrame);
+  }
+
+  function svgIcon(paths) {
+    const ns = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(ns, 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('stroke', 'currentColor');
+    svg.setAttribute('stroke-width', '2');
+    svg.setAttribute('stroke-linecap', 'round');
+    svg.setAttribute('stroke-linejoin', 'round');
+    svg.setAttribute('aria-hidden', 'true');
+    for (const [tag, attrs] of paths) {
+      const node = document.createElementNS(ns, tag);
+      for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
+      svg.append(node);
+    }
+    return svg;
+  }
+
+  function closeBlockMenu() {
+    if (!activeMenu) return;
+    activeMenu.card.classList.remove('menu-open');
+    activeMenu.menu.remove();
+    activeMenu = null;
+  }
+
+  function cancelLongPress() {
+    if (!longPress) return;
+    clearTimeout(longPress.timer);
+    longPress = null;
+  }
+
+  function deleteComponent(nodeId) {
+    closeBlockMenu();
+    if (mission !== workbench) return;
+    const index = project.nodes.findIndex(node => node.id === nodeId);
+    if (index <= 0) return;
+    const removed = project.nodes[index];
+    const label = caption(removed, true);
+    const removedWires = project.wires.filter(w => w.from === nodeId || w.to === nodeId);
+    const nextNodes = project.nodes.filter(node => node.id !== nodeId);
+    const nextWires = project.wires.filter(w => w.from !== nodeId && w.to !== nodeId);
+    project = { ...project, nodes: nextNodes, wires: nextWires };
+    waiting = null;
+    proposal = null;
+    for (const wire of removedWires) {
+      revealed.delete(wire);
+      wireCustomColors.delete(wire);
+    }
+    positions.delete(nodeId);
+    assignedBanks.delete(nodeId);
+    nodeRemarks.delete(nodeId);
+    if (selection === nodeId) {
+      selection = undefined;
+      selectedPin = undefined;
+    }
+    if (missing?.target === nodeId) missing = null;
+    if (boardSuggestion?.targetId === nodeId) boardSuggestion = null;
+    hotbarVersion = '';
+    message = 'Removed ' + label;
+    updateView();
+    scheduleAutosave();
+  }
+
+  const partFamilies = [
+    /ultrasonic|sonar|distance|tof|vl53|hc-sr04|rcwl-1601/i,
+    /tft|oled|lcd|display|e-?ink|epaper|matrix|7-segment|neopixel/i,
+    /motor driver|h-bridge|tb6612|drv88|mp6550|l293|l298|stepper/i,
+    /servo|pca9685/i,
+    /\bmotor\b|gearmotor/i,
+    /microsd|sd card|\bsd\b/i,
+    /level shift|level convert|level translat|txb010|bss138|74lvc245/i,
+    /buck|boost|regulator|power supply|wall power|battery|lipo|converter/i,
+    /capacitor/i,
+    /resistor|potentiometer/i,
+    /accelerometer|gyro|imu|magnetometer|compass|bme|bmp|temperature|humidity|pressure|lux|light|color|ir receiver|infrared|gps|rtc|timer/i,
+    /liquid|etape|moisture|water|soil|fsr|force|flex|strain|load cell/i,
+    /button|switch|encoder|joystick|keypad|trellis/i,
+    /\bled\b|filament|sequin|buzzer|speaker|piezo/i
+  ];
+
+  function findSimilarCompatibleParts(node) {
+    const def = registry.get(node.type);
+    if (!def) return [];
+    const ctrl = project?.nodes?.[0];
+    const ctrlDef = ctrl ? registry.get(ctrl.type) : null;
+    const is3v3Board = ctrl?.type === 'esp8266' || /esp32|rp2040|stm32|feather|3\.3\s*v/i.test(`${ctrlDef?.name || ''} ${ctrlDef?.subtitle || ''}`);
+    const isArduinoBoard = ['adafruit-4806', 'adafruit-191', 'adafruit-193', 'adafruit-883', 'adafruit-1498'].includes(ctrl?.type);
+    const srcText = `${def.name || ''} ${def.label || ''} ${def.subtitle || ''} ${def.help || ''}`;
+    const srcFamilies = partFamilies.map((rx, idx) => rx.test(srcText) ? idx : -1).filter(idx => idx >= 0);
+    const stopWords = new Set(['adafruit', 'pololu', 'with', 'for', 'and', 'the', 'from', 'pack', 'board', 'breakout', 'module', 'extras', 'headers', 'assembled', 'compatible', 'digital', 'analog']);
+    const words = new Set(
+      `${def.name || ''} ${def.label || ''}`.toLowerCase().split(/[^a-z0-9]+/)
+        .filter(w => w.length >= 3 && !stopWords.has(w))
+    );
+
+    const scored = [];
+    for (const cand of catalog) {
+      if (cand.id === def.id || isControllerBoard(cand)) continue;
+      const text = `${cand.name || ''} ${cand.label || ''} ${cand.subtitle || ''} ${cand.help || ''}`;
+      let score = 0;
+      for (const fam of srcFamilies) if (partFamilies[fam].test(text)) score += 14;
+      if (cand.category && def.category && cand.category.toLowerCase() === def.category.toLowerCase()) score += 4;
+      const candWords = `${cand.name || ''} ${cand.label || ''}`.toLowerCase().split(/[^a-z0-9]+/);
+      for (const w of candWords) if (words.has(w)) score += 3;
+      if (score <= 0) continue;
+
+      // Boost parts compatible with the current main board and penalize mismatched shields/bare flex panels.
+      const isArduinoShield = /\bshield\b/i.test(cand.name || '') && /arduino|uno|tft touch shield/i.test(text);
+      const isFeatherWing = /featherwing/i.test(cand.name || '');
+      const isBareFlex = /fine-pitch|fpc|bare.*panel|without headers/i.test(text);
+      if (is3v3Board) {
+        if (/3\.3\s*v|3v\b|3v\s+or\s+5v|stemma qt|qwiic|breakout/i.test(text)) score += 6;
+        if (isArduinoShield || isBareFlex) score -= 12;
+        if (isFeatherWing && !/feather/i.test(ctrlDef?.name || '')) score -= 10;
+      } else if (isArduinoBoard) {
+        if (/5\s*v|arduino|uno/i.test(text)) score += 5;
+        if (isFeatherWing || isBareFlex) score -= 10;
+      }
+      if (score > 2) scored.push({ cand, score });
+    }
+    scored.sort((a, b) => b.score - a.score || (a.cand.label || a.cand.name).localeCompare(b.cand.label || b.cand.name));
+    return scored.slice(0, 6).map(item => item.cand);
+  }
+
+  function replaceComponent(nodeId, nextType) {
+    closeBlockMenu();
+    if (mission !== workbench) return;
+    const index = project.nodes.findIndex(node => node.id === nodeId);
+    if (index <= 0) return;
+    const oldNode = project.nodes[index];
+    const oldPos = positions.get(nodeId);
+    const oldBank = assignedBanks.get(nodeId);
+    const removedWires = project.wires.filter(w => w.from === nodeId || w.to === nodeId);
+    const replacement = makeNode(nodeId, nextType, registry);
+    const nextNodes = project.nodes.slice();
+    nextNodes[index] = replacement;
+    const nextWires = project.wires.filter(w => w.from !== nodeId && w.to !== nodeId);
+    project = { ...project, nodes: nextNodes, wires: nextWires };
+    waiting = null;
+    proposal = null;
+    for (const wire of removedWires) {
+      revealed.delete(wire);
+      wireCustomColors.delete(wire);
+    }
+    if (oldBank !== undefined) assignedBanks.set(nodeId, oldBank);
+    if (oldPos) positions.set(nodeId, oldPos);
+    nodeRemarks.delete(nodeId);
+    if (missing?.target === nodeId) missing = null;
+    if (boardSuggestion?.targetId === nodeId) boardSuggestion = null;
+    hotbarVersion = '';
+    selection = nodeId;
+    selectedPin = undefined;
+    message = 'Replaced ' + caption(oldNode, true) + ' with ' + caption(replacement, true);
+    updateView();
+    scheduleAutosave();
+    const adjustable = registry.get(nextType)?.adjustableOutput;
+    if (adjustable) {
+      $('buildUses').open = false;
+      $('pinDetails').open = true;
+    } else {
+      void requestPinout(nodeId);
+    }
+  }
+
+  function openBlockMenu(nodeId) {
+    closeBlockMenu();
+    const card = cards.get(nodeId);
+    const node = project?.nodes.find(item => item.id === nodeId);
+    if (!card || !node) return;
+    const menu = element('div', '', 'block-menu');
+    menu.setAttribute('role', 'toolbar');
+    menu.setAttribute('aria-label', caption(node, true) + ' actions');
+    menu.addEventListener('pointerdown', event => event.stopPropagation());
+    menu.addEventListener('click', event => event.stopPropagation());
+
+    const infoBtn = element('button', '', 'info-btn');
+    infoBtn.type = 'button';
+    infoBtn.title = 'Component info';
+    infoBtn.setAttribute('aria-label', 'Info for ' + caption(node, true));
+    infoBtn.append(svgIcon([
+      ['circle', { cx: '12', cy: '12', r: '9' }],
+      ['line', { x1: '12', y1: '16', x2: '12', y2: '12' }],
+      ['line', { x1: '12', y1: '8', x2: '12.01', y2: '8' }]
+    ]));
+    infoBtn.addEventListener('click', event => {
+      event.stopPropagation();
+      closeBlockMenu();
+      choose(nodeId, undefined, false);
+      $('buildUses').open = false;
+      $('pinDetails').open = true;
+    });
+    menu.append(infoBtn);
+
+    const isMainBoard = mission === workbench && nodeId === project.nodes[0]?.id;
+    const isPeripheral = mission === workbench && nodeId !== project.nodes[0]?.id;
+    if (isPeripheral || isMainBoard) {
+      const replaceBtn = element('button', '', 'replace-btn');
+      replaceBtn.type = 'button';
+      replaceBtn.title = isMainBoard ? 'Replace main board' : 'Replace with similar compatible component';
+      replaceBtn.setAttribute('aria-label', 'Replace ' + caption(node, true));
+      replaceBtn.append(svgIcon([
+        ['polyline', { points: '17 1 21 5 17 9' }],
+        ['path', { d: 'M3 11V9a4 4 0 0 1 4-4h14' }],
+        ['polyline', { points: '7 23 3 19 7 15' }],
+        ['path', { d: 'M21 13v2a4 4 0 0 1-4 4H3' }]
+      ]));
+      replaceBtn.addEventListener('click', event => {
+        event.stopPropagation();
+        const existingPicker = menu.querySelector('.replace-picker');
+        if (existingPicker) { existingPicker.remove(); return; }
+        const alternatives = isMainBoard
+          ? controllerBoards().filter(b => b.id !== node.type).slice(0, 6)
+          : findSimilarCompatibleParts(node);
+        const picker = element('div', '', 'replace-picker');
+        picker.append(element('div', alternatives.length
+          ? (isMainBoard ? 'Swap main board to:' : 'Replace with compatible part:')
+          : 'No similar compatible parts found.', 'replace-picker-title'));
+        for (const alt of alternatives) {
+          const opt = element('button', '', 'replace-option');
+          opt.type = 'button';
+          opt.dataset.shape = shape({ type: alt.id });
+          opt.append(partArt({ type: alt.id }), element('span', alt.label || alt.name));
+          opt.addEventListener('click', e => {
+            e.stopPropagation();
+            if (isMainBoard) {
+              closeBlockMenu();
+              swapMainBoard(alt.id);
+            } else {
+              replaceComponent(nodeId, alt.id);
+            }
+          });
+          picker.append(opt);
+        }
+        menu.append(picker);
+      });
+      menu.append(replaceBtn);
+    }
+
+    if (isPeripheral) {
+      const delBtn = element('button', '', 'delete-btn');
+      delBtn.type = 'button';
+      delBtn.title = 'Delete component';
+      delBtn.setAttribute('aria-label', 'Delete ' + caption(node, true));
+      delBtn.append(svgIcon([
+        ['polyline', { points: '3 6 5 6 21 6' }],
+        ['path', { d: 'M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6' }],
+        ['path', { d: 'M10 11v6' }],
+        ['path', { d: 'M14 11v6' }],
+        ['path', { d: 'M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2' }]
+      ]));
+      delBtn.addEventListener('click', event => {
+        event.stopPropagation();
+        deleteComponent(nodeId);
+      });
+      menu.append(delBtn);
+    }
+
+    card.classList.add('menu-open');
+    card.append(menu);
+    activeMenu = { nodeId, card, menu };
+  }
+
   blocks.addEventListener('pointerdown', event => {
+    if (event.target.closest('.block-menu')) return;
+    if (activeMenu && activeMenu.card !== event.target.closest('.block')) closeBlockMenu();
+    const anyCard = event.target.closest('.block:not(.staged)');
+    if (anyCard && (event.pointerType === 'touch' || event.button === 0) && !pinch) {
+      cancelLongPress();
+      const nodeId = anyCard.dataset.node;
+      const startX = event.clientX;
+      const startY = event.clientY;
+      const pointerId = event.pointerId;
+      longPress = {
+        id: pointerId, nodeId, startX, startY,
+        timer: setTimeout(() => {
+          if (!longPress || longPress.id !== pointerId) return;
+          longPress = null;
+          if (drag?.moving) return;
+          drag = null;
+          clickAfterDrag = { node: nodeId, expires: performance.now() + 500 };
+          navigator.vibrate?.(18);
+          openBlockMenu(nodeId);
+        }, 450)
+      };
+    }
     const card = movableCard(event);
-    if (!card || event.button !== 0 || drag) return;
-    const box = card.getBoundingClientRect();
+    if (!card || event.button !== 0 || drag || pinch) return;
+    cancelPanInertia();
+    cancelZoomAnimation();
     drag = {
       id: event.pointerId, node: card.dataset.node, handle: event.target.closest('button'),
-      offsetX: event.clientX - box.left, offsetY: event.clientY - box.top,
-      startX: event.clientX, startY: event.clientY, moving: false
+      startX: event.clientX, startY: event.clientY,
+      clientX: event.clientX, clientY: event.clientY,
+      moving: false, lastFrame: 0,
+      offsetX: 0, offsetY: 0, baseLeft: 0, baseTop: 0,
+      cardW: 0, cardH: 0, sceneWidth: 0, sceneHeight: 0
     };
   });
 
+  blocks.addEventListener('contextmenu', event => {
+    const card = event.target.closest('.block:not(.staged)');
+    if (!card) return;
+    event.preventDefault();
+    cancelLongPress();
+    if (activeMenu && activeMenu.nodeId === card.dataset.node) return;
+    openBlockMenu(card.dataset.node);
+  });
+
   window.addEventListener('pointermove', event => {
+    if (longPress && event.pointerId === longPress.id) {
+      if (Math.hypot(event.clientX - longPress.startX, event.clientY - longPress.startY) >= 6) {
+        cancelLongPress();
+      }
+    }
     if (!drag || event.pointerId !== drag.id) return;
     const card = cards.get(drag.node);
     if (!card) return;
+    drag.clientX = event.clientX;
+    drag.clientY = event.clientY;
     if (!drag.moving && Math.hypot(event.clientX - drag.startX, event.clientY - drag.startY) < 5) return;
     if (!drag.moving) {
+      cancelLongPress();
+      closeBlockMenu();
+      const scene = surface.getBoundingClientRect();
+      const box = card.getBoundingClientRect();
+      const prev = transforms.get(card) || { x: 0, y: 0 };
       drag.moving = true;
-      if (drag.handle.isConnected) drag.handle.setPointerCapture?.(event.pointerId);
+      drag.offsetX = (drag.startX - box.left) / zoom;
+      drag.offsetY = (drag.startY - box.top) / zoom;
+      drag.cardW = box.width / zoom;
+      drag.cardH = box.height / zoom;
+      drag.baseLeft = (box.left - scene.left) / zoom - prev.x;
+      drag.baseTop = (box.top - scene.top) / zoom - prev.y;
+      drag.sceneWidth = surface.offsetWidth;
+      drag.sceneHeight = surface.offsetHeight;
+      card.classList.add('dragging');
+      if (drag.handle?.isConnected) drag.handle.setPointerCapture?.(event.pointerId);
     }
     event.preventDefault();
-    card.classList.add('dragging');
-    const view = viewport.getBoundingClientRect();
-    const shift = (point, low, high) => point > high - 18 ? 12 : point < low + 18 ? -12 : 0;
-    viewport.scrollLeft += shift(event.clientX, view.left, view.right);
-    viewport.scrollTop += shift(event.clientY, view.top, view.bottom);
-    const scene = surface.getBoundingClientRect();
-    const position = { x: event.clientX - scene.left - drag.offsetX, y: event.clientY - scene.top - drag.offsetY };
-    const box = card.getBoundingClientRect();
-    const inset = clearance + 5;
-    position.x = Math.max(inset, Math.min(position.x, scene.width - box.width - inset));
-    position.y = Math.max(inset, Math.min(position.y, scene.height - box.height - inset));
-    positions.set(drag.node, position);
-    placeCard(card, position);
-    scheduleDraw();
+    scheduleDragFrame();
   }, { passive: false });
 
   function endDrag(event) {
+    if (longPress && event.pointerId === longPress.id) cancelLongPress();
     if (!drag || event.pointerId !== drag.id) return;
+    if (dragFrame) {
+      cancelAnimationFrame(dragFrame);
+      dragFrame = 0;
+    }
     if (drag.moving) {
       const card = cards.get(drag.node);
       card?.classList.remove('dragging');
       clickAfterDrag = { node: drag.node, expires: performance.now() + 350 };
+      scheduleDraw();
+      scheduleAutosave();
     }
     drag = null;
   }
@@ -601,7 +1333,9 @@
   window.addEventListener('pointerup', endDrag);
   window.addEventListener('pointercancel', endDrag);
   blocks.addEventListener('click', event => {
-    if (!clickAfterDrag || clickAfterDrag.node !== movableCard(event)?.dataset.node || performance.now() > clickAfterDrag.expires) return;
+    if (event.target.closest('.block-menu')) return;
+    const clickedNode = event.target.closest('.block')?.dataset.node;
+    if (!clickAfterDrag || clickAfterDrag.node !== clickedNode || performance.now() > clickAfterDrag.expires) return;
     clickAfterDrag = null;
     event.stopPropagation();
   }, true);
@@ -613,16 +1347,147 @@
     event.preventDefault();
     const scene = surface.getBoundingClientRect();
     const old = card.getBoundingClientRect();
-    placeCard(card, { x: old.left - scene.left + direction[0] * pitch, y: old.top - scene.top + direction[1] * pitch });
+    placeCard(card, {
+      x: (old.left - scene.left) / zoom + direction[0] * pitch,
+      y: (old.top - scene.top) / zoom + direction[1] * pitch
+    });
     const moved = card.getBoundingClientRect();
-    positions.set(card.dataset.node, { x: moved.left - scene.left, y: moved.top - scene.top });
+    positions.set(card.dataset.node, {
+      x: (moved.left - scene.left) / zoom,
+      y: (moved.top - scene.top) / zoom
+    });
     scheduleDraw();
+    scheduleAutosave();
   });
 
+  function applyPanFrame() {
+    panFrame = 0;
+    if (!pan) return;
+    viewport.scrollLeft = pan.left - (pan.clientX - pan.x);
+    viewport.scrollTop = pan.top - (pan.clientY - pan.y);
+  }
+
+  function startPanInertia(vx, vy) {
+    cancelPanInertia();
+    let speedX = vx;
+    let speedY = vy;
+    let last = performance.now();
+    function tick(now) {
+      const dt = Math.min(48, now - last);
+      last = now;
+      const factor = dt / 16.67;
+      const prevLeft = viewport.scrollLeft;
+      const prevTop = viewport.scrollTop;
+      viewport.scrollLeft -= speedX * factor;
+      viewport.scrollTop -= speedY * factor;
+      const decay = Math.pow(0.92, factor);
+      speedX *= decay;
+      speedY *= decay;
+      const moved = viewport.scrollLeft !== prevLeft || viewport.scrollTop !== prevTop;
+      if (moved && Math.hypot(speedX, speedY) > 0.25) {
+        inertiaFrame = requestAnimationFrame(tick);
+      } else {
+        inertiaFrame = 0;
+      }
+    }
+    inertiaFrame = requestAnimationFrame(tick);
+  }
+
+  function distanceToSegment(px, py, ax, ay, bx, by) {
+    const dx = bx - ax;
+    const dy = by - ay;
+    const lenSq = dx * dx + dy * dy;
+    const t = lenSq > 0.0001 ? Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / lenSq)) : 0;
+    return Math.hypot(px - (ax + t * dx), py - (ay + t * dy));
+  }
+
+  function hitTestWire(clientX, clientY, radiusPx) {
+    if (!renderedPaths.length) return null;
+    const rect = surface.getBoundingClientRect();
+    const sx = (clientX - rect.left) / zoom;
+    const sy = (clientY - rect.top) / zoom;
+    const maxDist = radiusPx / zoom;
+    let best = null;
+    let bestDist = maxDist;
+    for (const entry of renderedPaths) {
+      const pts = entry.metrics.points;
+      for (let i = 1; i < pts.length; i++) {
+        const d = distanceToSegment(sx, sy, pts[i - 1][0], pts[i - 1][1], pts[i][0], pts[i][1]);
+        if (d < bestDist) {
+          bestDist = d;
+          best = entry;
+        }
+      }
+    }
+    return best;
+  }
+
+  function pickUniqueWireColor() {
+    const used = new Set(wireCustomColors.values());
+    for (let i = 0; i < uniqueWirePalette.length; i++) {
+      const candidate = uniqueWirePalette[(wireColorCursor + i) % uniqueWirePalette.length];
+      if (!used.has(candidate)) {
+        wireColorCursor = (wireColorCursor + i + 1) % uniqueWirePalette.length;
+        return candidate;
+      }
+    }
+    const fallback = uniqueWirePalette[wireColorCursor % uniqueWirePalette.length];
+    wireColorCursor = (wireColorCursor + 1) % uniqueWirePalette.length;
+    return fallback;
+  }
+
+  function wireRouteLabel(wire) {
+    const source = project?.nodes.find(item => item.id === wire.from);
+    const target = project?.nodes.find(item => item.id === wire.to);
+    if (!source || !target) return '';
+    return titleFor(source) + ' ' + pinDescription(source, wire.pin) + ' ↔ ' + titleFor(target) + ' ' + pinDescription(target, wire.toPin ?? 0);
+  }
+
+  function toggleWireHighlight(wire) {
+    if (wireCustomColors.has(wire)) {
+      wireCustomColors.delete(wire);
+      if (message && message === wireRouteLabel(wire)) message = '';
+    } else {
+      wireCustomColors.set(wire, pickUniqueWireColor());
+      snakeBursts.set(wire, { start: performance.now(), reverse: false });
+      message = wireRouteLabel(wire);
+    }
+    updateStatus();
+    paintWires(performance.now());
+    ensureAnimLoop();
+    scheduleAutosave();
+  }
+
   viewport.addEventListener('pointerdown', event => {
+    cancelPanInertia();
+    cancelZoomAnimation();
+    if (!event.target.closest('.block-menu') && !event.target.closest('.block')) closeBlockMenu();
+    if (!event.target.closest('.popover')) {
+      $('buildUses').open = false;
+      $('pinDetails').open = false;
+    }
+    if (!event.target.closest('.block') && (event.pointerType === 'touch' || event.button === 0)) {
+      wireTap = { id: event.pointerId, x: event.clientX, y: event.clientY, pointerType: event.pointerType, moved: false };
+    }
+    if (event.pointerType === 'touch') {
+      activeTouches.set(event.pointerId, { x: event.clientX, y: event.clientY });
+      if (activeTouches.size === 2 && (!drag || !drag.moving)) {
+        drag = null;
+        wireTap = null;
+        const [a, b] = [...activeTouches.values()];
+        pinch = {
+          distance: Math.max(1, Math.hypot(b.x - a.x, b.y - a.y)),
+          startZoom: zoom
+        };
+      }
+      return;
+    }
     if (event.pointerType !== 'mouse' || event.button !== 0 || event.target.closest('.block') || pan) return;
     pan = {
       id: event.pointerId, x: event.clientX, y: event.clientY,
+      clientX: event.clientX, clientY: event.clientY,
+      lastX: event.clientX, lastY: event.clientY, lastTime: performance.now(),
+      vx: 0, vy: 0,
       left: viewport.scrollLeft, top: viewport.scrollTop
     };
     viewport.setPointerCapture?.(event.pointerId);
@@ -631,40 +1496,438 @@
   });
 
   viewport.addEventListener('pointermove', event => {
-    if (pan?.id !== event.pointerId) return;
-    viewport.scrollLeft = pan.left - (event.clientX - pan.x);
-    viewport.scrollTop = pan.top - (event.clientY - pan.y);
-  });
+    if (wireTap?.id === event.pointerId && !wireTap.moved) {
+      if (Math.hypot(event.clientX - wireTap.x, event.clientY - wireTap.y) > 7) wireTap.moved = true;
+    }
+    if (event.pointerType === 'touch' && activeTouches.has(event.pointerId)) {
+      activeTouches.set(event.pointerId, { x: event.clientX, y: event.clientY });
+      if (pinch && activeTouches.size === 2) {
+        event.preventDefault();
+        const [a, b] = [...activeTouches.values()];
+        const distance = Math.max(1, Math.hypot(b.x - a.x, b.y - a.y));
+        setZoomAt(pinch.startZoom * (distance / pinch.distance), (a.x + b.x) / 2, (a.y + b.y) / 2);
+      }
+      return;
+    }
+    if (pan?.id !== event.pointerId) {
+      if (event.pointerType === 'mouse' && !drag && !event.target.closest('.block')) {
+        viewport.classList.toggle('wire-hover', Boolean(hitTestWire(event.clientX, event.clientY, 10)));
+      } else {
+        viewport.classList.remove('wire-hover');
+      }
+      return;
+    }
+    const now = performance.now();
+    const dt = Math.max(1, now - pan.lastTime);
+    const instantVx = ((event.clientX - pan.lastX) / dt) * 16.67;
+    const instantVy = ((event.clientY - pan.lastY) / dt) * 16.67;
+    pan.vx = pan.vx * 0.55 + instantVx * 0.45;
+    pan.vy = pan.vy * 0.55 + instantVy * 0.45;
+    pan.lastX = event.clientX;
+    pan.lastY = event.clientY;
+    pan.lastTime = now;
+    pan.clientX = event.clientX;
+    pan.clientY = event.clientY;
+    if (!panFrame) panFrame = requestAnimationFrame(applyPanFrame);
+  }, { passive: false });
 
   function endPan(event) {
+    if (wireTap?.id === event.pointerId) {
+      const tap = wireTap;
+      wireTap = null;
+      if (event.type === 'pointerup' && !tap.moved && !pinch && !drag?.moving) {
+        const hit = hitTestWire(event.clientX, event.clientY, tap.pointerType === 'touch' ? 18 : 11);
+        if (hit) toggleWireHighlight(hit.wire);
+      }
+    }
+    if (event.pointerType === 'touch') {
+      activeTouches.delete(event.pointerId);
+      if (activeTouches.size < 2) pinch = null;
+    }
     if (pan?.id !== event.pointerId) return;
+    if (panFrame) {
+      cancelAnimationFrame(panFrame);
+      panFrame = 0;
+      viewport.scrollLeft = pan.left - (pan.clientX - pan.x);
+      viewport.scrollTop = pan.top - (pan.clientY - pan.y);
+    }
+    const { vx, vy, lastTime } = pan;
     pan = null;
     viewport.classList.remove('panning');
+    if (performance.now() - lastTime < 80 && Math.hypot(vx, vy) > 0.6) {
+      startPanInertia(Math.max(-36, Math.min(36, vx)), Math.max(-36, Math.min(36, vy)));
+    }
   }
 
-  viewport.addEventListener('pointerup', endPan);
-  viewport.addEventListener('pointercancel', endPan);
+  window.addEventListener('pointerup', endPan);
+  window.addEventListener('pointercancel', endPan);
   viewport.addEventListener('lostpointercapture', endPan);
+  viewport.addEventListener('wheel', event => {
+    cancelPanInertia();
+    if (!(event.ctrlKey || event.metaKey)) return;
+    event.preventDefault();
+    cancelZoomAnimation();
+    const factor = Math.exp(-event.deltaY * 0.0022);
+    setZoomAt(zoom * factor, event.clientX, event.clientY);
+  }, { passive: false });
 
-  function strokeWire(wire, points) {
-    pen.beginPath();
-    pen.moveTo(...points[0]);
-    for (const point of points.slice(1)) pen.lineTo(...point);
-    pen.strokeStyle = '#172018';
-    pen.lineWidth = 5.5;
-    pen.stroke();
-    pen.strokeStyle = wireColors[model.wireRole(project, wire)] || wireColors.signal;
-    pen.lineWidth = 2.75;
-    pen.stroke();
+  function simplifyPoints(raw) {
+    const clean = [];
+    for (const pt of raw) {
+      const last = clean[clean.length - 1];
+      if (last && Math.abs(last[0] - pt[0]) < 0.25 && Math.abs(last[1] - pt[1]) < 0.25) continue;
+      clean.push(pt);
+    }
+    if (clean.length <= 2) return clean;
+    const out = [clean[0]];
+    for (let i = 1; i < clean.length - 1; i++) {
+      const a = out[out.length - 1];
+      const b = clean[i];
+      const c = clean[i + 1];
+      const cross = (b[0] - a[0]) * (c[1] - b[1]) - (b[1] - a[1]) * (c[0] - b[0]);
+      if (Math.abs(cross) > 0.5) out.push(b);
+    }
+    out.push(clean[clean.length - 1]);
+    return out;
   }
 
-  function drawMovedWires(rect, endpoint) {
+  function buildPathMetrics(rawPoints) {
+    const points = simplifyPoints(rawPoints);
+    const cum = [0];
+    let total = 0;
+    for (let i = 1; i < points.length; i++) {
+      total += Math.hypot(points[i][0] - points[i - 1][0], points[i][1] - points[i - 1][1]);
+      cum.push(total);
+    }
+    return { points, cum, total };
+  }
+
+  function pointAtDistance(metrics, dist) {
+    const { points, cum, total } = metrics;
+    if (!points.length) return { x: 0, y: 0, dx: 1, dy: 0 };
+    if (points.length === 1 || total <= 0.001) return { x: points[0][0], y: points[0][1], dx: 1, dy: 0 };
+    const d = Math.max(0, Math.min(total, dist));
+    let lo = 0;
+    let hi = cum.length - 1;
+    while (lo + 1 < hi) {
+      const mid = (lo + hi) >> 1;
+      if (cum[mid] <= d) lo = mid;
+      else hi = mid;
+    }
+    const segLen = cum[lo + 1] - cum[lo];
+    const t = segLen > 0.0001 ? (d - cum[lo]) / segLen : 0;
+    const a = points[lo];
+    const b = points[lo + 1];
+    const vx = b[0] - a[0];
+    const vy = b[1] - a[1];
+    const len = Math.hypot(vx, vy) || 1;
+    return { x: a[0] + vx * t, y: a[1] + vy * t, dx: vx / len, dy: vy / len };
+  }
+
+  function slicePoints(metrics, startDist, endDist) {
+    const { points, cum, total } = metrics;
+    if (points.length < 2 || total <= 0.001) return points;
+    const a = Math.max(0, Math.min(total, startDist));
+    const b = Math.max(0, Math.min(total, endDist));
+    if (Math.abs(b - a) < 0.25) return [];
+    const forward = b >= a;
+    const loDist = forward ? a : b;
+    const hiDist = forward ? b : a;
+    const out = [];
+    const pStart = pointAtDistance(metrics, loDist);
+    out.push([pStart.x, pStart.y]);
+    for (let i = 1; i < points.length - 1; i++) {
+      if (cum[i] > loDist + 0.25 && cum[i] < hiDist - 0.25) out.push(points[i]);
+    }
+    const pEnd = pointAtDistance(metrics, hiDist);
+    out.push([pEnd.x, pEnd.y]);
+    return forward ? out : out.reverse();
+  }
+
+  function traceRoundedPath(pts) {
+    if (pts.length < 2) return false;
+    pen.beginPath();
+    pen.moveTo(pts[0][0], pts[0][1]);
+    for (let i = 1; i < pts.length - 1; i++) {
+      const prev = pts[i - 1];
+      const curr = pts[i];
+      const next = pts[i + 1];
+      const dx1 = prev[0] - curr[0];
+      const dy1 = prev[1] - curr[1];
+      const dx2 = next[0] - curr[0];
+      const dy2 = next[1] - curr[1];
+      const len1 = Math.hypot(dx1, dy1);
+      const len2 = Math.hypot(dx2, dy2);
+      const r = Math.min(6, len1 * 0.42, len2 * 0.42);
+      if (r < 1) {
+        pen.lineTo(curr[0], curr[1]);
+      } else {
+        pen.lineTo(curr[0] + (dx1 / len1) * r, curr[1] + (dy1 / len1) * r);
+        pen.quadraticCurveTo(curr[0], curr[1], curr[0] + (dx2 / len2) * r, curr[1] + (dy2 / len2) * r);
+      }
+    }
+    const last = pts[pts.length - 1];
+    pen.lineTo(last[0], last[1]);
+    return true;
+  }
+
+  function wireMatchesSelection(wire) {
+    if (!selection) return true;
+    const matchesEnd = (node, pin) => node === selection && (selectedPin === undefined || pin === selectedPin);
+    return matchesEnd(wire.from, wire.pin) || matchesEnd(wire.to, wire.toPin ?? 0);
+  }
+
+  function strokePath(pts, color, focused, dimmed, highlighted = false) {
+    if (!traceRoundedPath(pts)) return;
+    pen.globalAlpha = dimmed ? 0.32 : 1;
+    pen.strokeStyle = '#151e17';
+    pen.lineWidth = highlighted ? 7.2 : (focused && selectedPin !== undefined ? 6.5 : 5.5);
+    pen.stroke();
+    pen.strokeStyle = color;
+    pen.lineWidth = highlighted ? 3.8 : (focused && selectedPin !== undefined ? 3.25 : 2.75);
+    pen.stroke();
+    pen.globalAlpha = 1;
+  }
+
+  function drawWireEndpointCaps(metrics, color) {
+    const start = metrics.points[0];
+    const end = metrics.points[metrics.points.length - 1];
+    if (!start || !end) return;
+    for (const pt of [start, end]) {
+      pen.fillStyle = '#0e1610';
+      pen.beginPath();
+      pen.arc(pt[0], pt[1], 6, 0, Math.PI * 2);
+      pen.fill();
+      pen.fillStyle = color;
+      pen.beginPath();
+      pen.arc(pt[0], pt[1], 4.2, 0, Math.PI * 2);
+      pen.fill();
+      pen.fillStyle = '#f8fff2';
+      pen.beginPath();
+      pen.arc(pt[0], pt[1], 1.7, 0, Math.PI * 2);
+      pen.fill();
+    }
+  }
+
+  function drawSnake(metrics, headDist, reverse, color, bright, alpha) {
+    const { total } = metrics;
+    if (total <= 1) return;
+    const segments = bright ? 8 : 6;
+    const spacing = bright ? 9 : 8.5;
+    for (let i = segments - 1; i >= 0; i--) {
+      const rawDist = headDist - i * spacing;
+      if (rawDist < 0 || rawDist > total) continue;
+      const dist = reverse ? total - rawDist : rawDist;
+      const pos = pointAtDistance(metrics, dist);
+      const ratio = 1 - i / segments;
+      const size = (bright ? 5.2 : 4.4) + ratio * (bright ? 5.2 : 4.2);
+      const half = size / 2;
+      pen.globalAlpha = alpha * (0.35 + 0.65 * ratio);
+      pen.fillStyle = '#0e1610';
+      pen.fillRect(pos.x - half - 1.25, pos.y - half - 1.25, size + 2.5, size + 2.5);
+      pen.fillStyle = i === 0 ? '#f6ffed' : color;
+      pen.fillRect(pos.x - half, pos.y - half, size, size);
+      if (i > 0) {
+        const inner = Math.max(2, size * 0.45);
+        pen.globalAlpha = alpha * (0.25 + 0.4 * ratio);
+        pen.fillStyle = '#ffffff';
+        pen.fillRect(pos.x - inner / 2, pos.y - inner / 2, inner, inner);
+      } else {
+        // Directional pixel eyes on the snake head so it visibly heads toward the terminal.
+        const fx = reverse ? -pos.dx : pos.dx;
+        const fy = reverse ? -pos.dy : pos.dy;
+        const px = -fy;
+        const py = fx;
+        const eyeForward = size * 0.18;
+        const eyeSpread = size * 0.24;
+        pen.globalAlpha = alpha;
+        pen.fillStyle = '#111a13';
+        pen.fillRect(pos.x + fx * eyeForward + px * eyeSpread - 1.1, pos.y + fy * eyeForward + py * eyeSpread - 1.1, 2.2, 2.2);
+        pen.fillRect(pos.x + fx * eyeForward - px * eyeSpread - 1.1, pos.y + fy * eyeForward - py * eyeSpread - 1.1, 2.2, 2.2);
+      }
+    }
+    pen.globalAlpha = 1;
+  }
+
+  function drawTargetBeacon(pos, color, now, alpha) {
+    const pulse = 0.5 + 0.5 * Math.sin(now * 0.015);
+    const size = 6 + pulse * 3.5;
+    pen.globalAlpha = alpha * (0.55 + 0.4 * pulse);
+    pen.fillStyle = '#0e1610';
+    pen.fillRect(pos.x - size / 2 - 1, pos.y - size / 2 - 1, size + 2, size + 2);
+    pen.fillStyle = color;
+    pen.fillRect(pos.x - size / 2, pos.y - size / 2, size, size);
+    pen.globalAlpha = 1;
+  }
+
+  function drawTerminalPing(pos, color, progress, alpha) {
+    if (progress <= 0 || progress >= 1) return;
+    const eased = 1 - Math.pow(1 - progress, 3);
+    const radius = 4 + eased * 14;
+    pen.globalAlpha = alpha * (1 - progress) * 0.95;
+    pen.strokeStyle = color;
+    pen.lineWidth = 2.5;
+    pen.beginPath();
+    pen.arc(pos.x, pos.y, radius, 0, Math.PI * 2);
+    pen.stroke();
+    pen.globalAlpha = alpha * (1 - progress) * 0.65;
+    pen.strokeStyle = '#f6ffed';
+    pen.lineWidth = 1.5;
+    pen.beginPath();
+    pen.arc(pos.x, pos.y, Math.max(2, radius * 0.6), 0, Math.PI * 2);
+    pen.stroke();
+    pen.globalAlpha = 1;
+  }
+
+  function stopAnimLoop() {
+    if (animFrame) {
+      cancelAnimationFrame(animFrame);
+      animFrame = 0;
+    }
+  }
+
+  function ensureAnimLoop() {
+    if (animFrame || document.hidden || !renderedPaths.length) return;
+    animFrame = requestAnimationFrame(runAnimFrame);
+  }
+
+  function runAnimFrame() {
+    animFrame = 0;
+    if (document.hidden || !renderedPaths.length) return;
+    paintWires(performance.now());
+    animFrame = requestAnimationFrame(runAnimFrame);
+  }
+
+  function paintWires(now) {
+    if (!pen || !canvasLogicalWidth || !canvasLogicalHeight) return;
+    pen.setTransform(canvasScale, 0, 0, canvasScale, 0, 0);
+    pen.clearRect(0, 0, canvasLogicalWidth, canvasLogicalHeight);
+    if (!renderedPaths.length) return;
+    pen.lineJoin = 'round';
+    pen.lineCap = 'round';
+
+    // Draw custom-highlighted wires last so they stand out cleanly on top of crossing bundles.
+    const ordered = wireCustomColors.size
+      ? [
+        ...renderedPaths.filter(entry => !wireCustomColors.has(entry.wire)),
+        ...renderedPaths.filter(entry => wireCustomColors.has(entry.wire))
+      ]
+      : renderedPaths;
+
+    for (const entry of ordered) {
+      const { wire, metrics, phase } = entry;
+      const customColor = wireCustomColors.get(wire);
+      const color = customColor || entry.color;
+      const highlighted = Boolean(customColor);
+      const focused = highlighted || wireMatchesSelection(wire);
+      const dimmed = !highlighted && selectedPin !== undefined && !focused;
+      const baseAlpha = dimmed ? 0.28 : 1;
+      const revealAnim = wireAnimations.get(wire);
+
+      if (revealAnim && !revealAnim.done) {
+        const duration = Math.max(680, Math.min(1350, metrics.total * 1.45 + 320));
+        const elapsed = now - revealAnim.start;
+        const target = pointAtDistance(metrics, revealAnim.reverse ? 0 : metrics.total);
+        if (elapsed < 0) {
+          const origin = pointAtDistance(metrics, revealAnim.reverse ? metrics.total : 0);
+          drawTargetBeacon(target, color, now, baseAlpha * 0.7);
+          pen.globalAlpha = baseAlpha * 0.85;
+          pen.fillStyle = '#f6ffed';
+          pen.fillRect(origin.x - 4, origin.y - 4, 8, 8);
+          pen.globalAlpha = 1;
+          continue;
+        }
+        if (elapsed < duration) {
+          // Faint guide track ahead of the snake so the corridor toward the terminal is readable.
+          if (traceRoundedPath(metrics.points)) {
+            pen.globalAlpha = baseAlpha * 0.16;
+            pen.strokeStyle = color;
+            pen.lineWidth = 2;
+            pen.stroke();
+            pen.globalAlpha = 1;
+          }
+          drawTargetBeacon(target, color, now, baseAlpha);
+          const t = elapsed / duration;
+          const headDist = t * metrics.total;
+          const grown = revealAnim.reverse
+            ? slicePoints(metrics, metrics.total, metrics.total - headDist)
+            : slicePoints(metrics, 0, headDist);
+          strokePath(grown, color, focused, dimmed, highlighted);
+          drawSnake(metrics, headDist, revealAnim.reverse, color, true, baseAlpha);
+          continue;
+        }
+        strokePath(metrics.points, color, focused, dimmed, highlighted);
+        if (highlighted) drawWireEndpointCaps(metrics, color);
+        const pingElapsed = elapsed - duration;
+        if (pingElapsed < 420) {
+          drawTerminalPing(target, color, pingElapsed / 420, baseAlpha);
+          continue;
+        }
+        revealAnim.done = true;
+      } else {
+        strokePath(metrics.points, color, focused, dimmed, highlighted);
+        if (highlighted) drawWireEndpointCaps(metrics, color);
+      }
+
+      if (metrics.total < 14) continue;
+
+      const burst = snakeBursts.get(wire);
+      if (burst) {
+        const speed = 290;
+        const tailLen = 72;
+        const burstElapsed = now - burst.start;
+        if (burstElapsed >= 0) {
+          const headDist = (burstElapsed / 1000) * speed;
+          if (headDist <= metrics.total + tailLen) {
+            drawSnake(metrics, headDist, burst.reverse, color, true, baseAlpha);
+            if (headDist >= metrics.total) {
+              const target = pointAtDistance(metrics, burst.reverse ? 0 : metrics.total);
+              drawTerminalPing(target, color, (headDist - metrics.total) / tailLen, baseAlpha);
+            }
+            continue;
+          }
+          snakeBursts.delete(wire);
+        }
+      }
+
+      // Continuous Snake-style pin train gliding from source pin toward destination terminal.
+      const strong = highlighted || (focused && selectedPin !== undefined);
+      const speed = strong ? 185 : 135;
+      const tailLen = 58;
+      const restGap = strong ? 45 : 110;
+      const cycle = metrics.total + tailLen + restGap;
+      const headDist = ((now / 1000) * speed + phase * cycle) % cycle;
+      if (headDist <= metrics.total + tailLen) {
+        drawSnake(metrics, headDist, false, color, strong, baseAlpha * (strong ? 1 : (focused ? 0.96 : 0.82)));
+        if (headDist >= metrics.total && headDist <= metrics.total + 34) {
+          const target = pointAtDistance(metrics, metrics.total);
+          drawTerminalPing(target, color, (headDist - metrics.total) / 34, baseAlpha * 0.72);
+        }
+      }
+    }
+  }
+
+  function recordWire(list, wire, rawPoints, index) {
+    const metrics = buildPathMetrics(rawPoints);
+    if (metrics.points.length < 2) return;
+    const color = wireColors[model.wireRole(project, wire)] || wireColors.signal;
+    list.push({ wire, color, metrics, phase: (index * 0.37) % 1 });
+  }
+
+  function buildMovedWires(rect, width, height, endpoint) {
+    const invZoom = 1 / zoom;
     const obstacles = [...cards.values()].map(card => {
       const box = card.getBoundingClientRect();
-      return { left: box.left - rect.left, right: box.right - rect.left, top: box.top - rect.top, bottom: box.bottom - rect.top };
+      return {
+        left: (box.left - rect.left) * invZoom,
+        right: (box.right - rect.left) * invZoom,
+        top: (box.top - rect.top) * invZoom,
+        bottom: (box.bottom - rect.top) * invZoom
+      };
     });
-    const routeAroundCards = createFreeRouter(rect.width, rect.height, obstacles);
-    for (const { wire, from, to } of routes) {
+    const routeAroundCards = createFreeRouter(width, height, obstacles);
+    const list = [];
+    routes.forEach(({ wire, from, to }, index) => {
       const a = endpoint(from), b = endpoint(to);
       const left = { x: a.elbow + (a.side ? 5 : -5), y: a.branchY, side: a.side };
       const right = { x: b.elbow + (b.side ? 5 : -5), y: b.branchY, side: b.side };
@@ -672,51 +1935,68 @@
       const bends = path
         ? [[path[0][0], left.y], ...path, [path.at(-1)[0], right.y]]
         : [[left.x, (left.y + right.y) / 2], [right.x, (left.y + right.y) / 2]];
-      strokeWire(wire, [
+      recordWire(list, wire, [
         [a.x, a.y], [a.elbow, a.y], [left.x, left.y], ...bends,
         [right.x, right.y], [b.elbow, b.y], [b.x, b.y]
-      ]);
-    }
+      ], index);
+    });
+    return list;
   }
 
-  function drawWires() {
+  function drawWires(skipReapply = false) {
     frame = 0;
     if (!pen) return;
-    const rect = surface.getBoundingClientRect();
-    const { width, height } = rect;
+    const width = surface.offsetWidth;
+    const height = surface.offsetHeight;
     if (!width || !height) return;
-    for (const [id, point] of positions) {
-      const card = cards.get(id);
-      if (card) placeCard(card, point);
+    if (!skipReapply) applySavedPositions();
+    const scale = Math.min((devicePixelRatio || 1) * Math.max(1, zoom), 2, 8192 / height, 8192 / width);
+    const pxW = Math.max(1, Math.round(width * scale));
+    const pxH = Math.max(1, Math.round(height * scale));
+    if (pxW !== canvasPixelWidth || pxH !== canvasPixelHeight) {
+      canvas.width = pxW;
+      canvas.height = pxH;
+      canvasPixelWidth = pxW;
+      canvasPixelHeight = pxH;
     }
-    const scale = Math.min(devicePixelRatio || 1, 2, 8192 / height, 8192 / width);
-    canvas.width = Math.max(1, Math.round(width * scale));
-    canvas.height = Math.max(1, Math.round(height * scale));
-    pen.setTransform(scale, 0, 0, scale, 0, 0);
-    pen.lineJoin = 'round';
+    canvasLogicalWidth = width;
+    canvasLogicalHeight = height;
+    canvasScale = scale;
+
+    if (!routes.length) {
+      renderedPaths = [];
+      stopAnimLoop();
+      pen.setTransform(scale, 0, 0, scale, 0, 0);
+      pen.clearRect(0, 0, width, height);
+      return;
+    }
+    const rect = surface.getBoundingClientRect();
+    const invZoom = 1 / zoom;
     function endpoint(terminal) {
       const box = terminal.pad.getBoundingClientRect();
       const card = terminal.card.getBoundingClientRect();
-      const y = box.top - rect.top + box.height / 2;
+      const y = (box.top - rect.top + box.height / 2) * invZoom;
       return {
         ...terminal,
-        x: box.left - rect.left + box.width / 2,
+        x: (box.left - rect.left + box.width / 2) * invZoom,
         y,
-        elbow: (terminal.side ? card.right : card.left) - rect.left + (terminal.side ? 4 : -4),
+        elbow: ((terminal.side ? card.right : card.left) - rect.left) * invZoom + (terminal.side ? 4 : -4),
         branchY: y + terminal.branch
       };
     }
     if (mission === workbench || positions.size) {
-      drawMovedWires(rect, endpoint);
+      renderedPaths = buildMovedWires(rect, width, height, endpoint);
+      paintWires(performance.now());
+      ensureAnimLoop();
       return;
     }
     const banks = [...blocks.children].map(bank => bank.getBoundingClientRect());
     if (banks.length !== 2) return;
     const layout = blocks.getBoundingClientRect();
     const edges = [
-      [layout.left - rect.left, banks[0].left - rect.left],
-      [banks[0].right - rect.left, banks[1].left - rect.left],
-      [banks[1].right - rect.left, layout.right - rect.left]
+      [(layout.left - rect.left) * invZoom, (banks[0].left - rect.left) * invZoom],
+      [(banks[0].right - rect.left) * invZoom, (banks[1].left - rect.left) * invZoom],
+      [(banks[1].right - rect.left) * invZoom, (layout.right - rect.left) * invZoom]
     ];
     const runs = [[], [], []];
     function run(lane, y1, y2) {
@@ -732,7 +2012,7 @@
         return { route, from, to };
       }
       const { card } = route.crossing;
-      const crossY = crossingHeight(route.crossing, card ? card.getBoundingClientRect().top - rect.top : 0);
+      const crossY = crossingHeight(route.crossing, card ? (card.getBoundingClientRect().top - rect.top) * invZoom : 0);
       from.run = run(from.lane, from.branchY, crossY);
       to.run = run(to.lane, to.branchY, crossY);
       return { route, from, to, crossY };
@@ -757,15 +2037,19 @@
       const [left, right] = edges[endpoint.lane];
       return (left + right) / 2 + (endpoint.run.track - (counts[endpoint.lane] - 1) / 2) * pitch;
     }
-    for (const { route, from, to, crossY } of paths) {
+    const list = [];
+    paths.forEach(({ route, from, to, crossY }, index) => {
       const x1 = track(from), x2 = track(to);
       const crossing = crossY === undefined ? [] : [[x1, crossY], [x2, crossY]];
-      strokeWire(route.wire, [
+      recordWire(list, route.wire, [
         [from.x, from.y], [from.elbow, from.y], [from.elbow + (from.side ? 5 : -5), from.branchY],
         [x1, from.branchY], ...crossing, [x2, to.branchY],
         [to.elbow + (to.side ? 5 : -5), to.branchY], [to.elbow, to.y], [to.x, to.y]
-      ]);
-    }
+      ], index);
+    });
+    renderedPaths = list;
+    paintWires(performance.now());
+    ensureAnimLoop();
   }
 
   async function getJSON(url, options) {
@@ -837,6 +2121,7 @@
     const { target, part } = lookup;
     lookup = null;
     missing = null;
+    boardSuggestion = null;
     $('productUrl').value = '';
     $('partSearch').value = '';
     if (target && project.nodes.some(node => node.id === target)) {
@@ -857,6 +2142,7 @@
     }
     const base = project;
     if (missing?.target === id) missing = null;
+    if (boardSuggestion?.targetId === id) boardSuggestion = null;
     const request = { id };
     waiting = request;
     renderDetails();
@@ -868,14 +2154,23 @@
       });
       if (base !== project) return;
       const result = applyPlan(project, id, plan, registry, model);
+      if (typeof plan.summary === 'string' && plan.summary.trim()) nodeRemarks.set(id, plan.summary.trim());
       if (result.additions.length) {
         proposal = { result, approved: 0, summary: shortReason(plan.summary), target: id };
+        boardSuggestion = null;
         message = '';
       } else if (result.addedWires.length) {
+        boardSuggestion = null;
         applyResult(result, shortReason(plan.summary), id);
       } else {
         const reason = plan.summary.trim();
-        if (typeof plan.missingPart === 'string' && plan.missingPart.trim()) {
+        const recId = typeof plan.recommendedBoard === 'string' ? plan.recommendedBoard.trim() : '';
+        const recDef = recId && recId !== project.nodes[0]?.type ? registry.get(recId) : null;
+        if (recDef && isControllerBoard(recDef)) {
+          boardSuggestion = { boardId: recDef.id, targetId: id, reason };
+          missing = null;
+          message = '';
+        } else if (typeof plan.missingPart === 'string' && plan.missingPart.trim()) {
           missing = { name: plan.missingPart.trim().slice(0, 120), reason, target: id };
           message = '';
         } else {
@@ -883,7 +2178,10 @@
         }
       }
     } catch (error) {
-      if (base === project) message = error.message;
+      if (base === project) {
+        message = error.message;
+        if (error.message) nodeRemarks.set(id, error.message);
+      }
     } finally {
       if (waiting === request) waiting = null;
       updateView();
@@ -896,10 +2194,12 @@
     result.project.wires = [...oldWires, ...result.addedWires];
     project = result.project;
     for (const wire of result.addedWires) revealed.add(wire);
+    queueWireSnakes(result.addedWires);
     if (missing?.target === id) missing = null;
     selection = id;
     selectedPin = undefined;
     message = summary;
+    scheduleAutosave();
   }
 
   function acceptSupport() {
@@ -912,15 +2212,340 @@
     updateView();
   }
 
-  function chooseMission(id) {
+  function wireKey(wire) {
+    return `${wire.from}:${wire.pin}->${wire.to}:${wire.toPin ?? 0}`;
+  }
+
+  function serializeDiagram(name = 'Blockcraft diagram') {
+    const posObj = {};
+    for (const [id, pt] of positions) posObj[id] = { x: Math.round(pt.x), y: Math.round(pt.y) };
+    const bankObj = {};
+    for (const [id, bank] of assignedBanks) bankObj[id] = bank;
+    const remarkObj = {};
+    for (const [id, text] of nodeRemarks) remarkObj[id] = text;
+    const colorObj = {};
+    for (const [wire, color] of wireCustomColors) colorObj[wireKey(wire)] = color;
+    return {
+      name,
+      savedAt: new Date().toISOString(),
+      sequence,
+      project: {
+        name: project.name || name,
+        boards: [],
+        nodes: project.nodes.map(({ firmware, ...node }) => structuredClone(node)),
+        wires: project.wires.map(w => ({ ...w }))
+      },
+      positions: posObj,
+      assignedBanks: bankObj,
+      remarks: remarkObj,
+      wireColors: colorObj
+    };
+  }
+
+  function scheduleAutosave() {
+    if (mission !== workbench || !project?.nodes?.length) return;
+    clearTimeout(autosaveTimer);
+    autosaveTimer = setTimeout(() => {
+      if (mission !== workbench || !project?.nodes?.length) return;
+      const snapshot = serializeDiagram('Autosave');
+      try { localStorage.setItem(AUTOSAVE_KEY, JSON.stringify(snapshot)); } catch {}
+      if (local) {
+        void fetch('/api/pinout/autosave', {
+          method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(snapshot)
+        }).catch(() => {});
+      }
+    }, 300);
+  }
+
+  function clearAutosave() {
+    clearTimeout(autosaveTimer);
+    try { localStorage.removeItem(AUTOSAVE_KEY); } catch {}
+    if (local) void fetch('/api/pinout/autosave', { method: 'DELETE' }).catch(() => {});
+  }
+
+  function readLocalAutosave() {
+    try {
+      const raw = localStorage.getItem(AUTOSAVE_KEY);
+      return raw ? JSON.parse(raw) : null;
+    } catch { return null; }
+  }
+
+  function readLocalSavedList() {
+    try {
+      const raw = localStorage.getItem(SAVED_LIST_KEY);
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? parsed : [];
+    } catch { return []; }
+  }
+
+  function writeLocalSavedList() {
+    try { localStorage.setItem(SAVED_LIST_KEY, JSON.stringify([...savedDiagrams.values()].slice(0, 30))); } catch {}
+  }
+
+  function validSnapshot(snapshot) {
+    if (!snapshot?.project || !Array.isArray(snapshot.project.nodes) || snapshot.project.nodes.length < 1) return false;
+    try { return model.valid(snapshot.project); }
+    catch { return false; }
+  }
+
+  function defaultDiagramName() {
+    const base = project.nodes[0] ? caption(project.nodes[0], true) : 'Blockcraft';
+    const extras = project.nodes
+      .filter(node => node.id !== 'controller' && node.id !== 'power')
+      .slice(0, 2)
+      .map(node => caption(node, true));
+    return extras.length ? base + ' + ' + extras.join(' + ') : base + ' diagram';
+  }
+
+  async function saveNamedDiagram() {
+    if (!project?.nodes?.length) return;
+    const suggested = defaultDiagramName();
+    const entered = typeof window.prompt === 'function' ? window.prompt('Save diagram name:', suggested) : suggested;
+    if (entered === null) return;
+    const name = entered.trim() || suggested;
+    const snapshot = serializeDiagram(name);
+    let record = { id: name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || ('diagram-' + Date.now()), ...snapshot };
+    if (local) {
+      try {
+        const response = await getJSON('/api/pinout/diagrams', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(snapshot)
+        });
+        if (response?.diagram?.id) record = response.diagram;
+      } catch (error) {
+        message = 'Saved in browser only (' + error.message + ')';
+        updateStatus();
+      }
+    }
+    savedDiagrams.set(record.id, record);
+    writeLocalSavedList();
+    rebuildMissionSelect();
+    message = 'Saved locally · ' + record.name;
+    updateStatus();
+    scheduleAutosave();
+  }
+
+  function applyDiagramSnapshot(snapshot) {
+    project = structuredClone(snapshot.project);
+    sequence = Math.max(Number(snapshot.sequence) || 0, project.nodes.length);
+    for (const [id, bank] of Object.entries(snapshot.assignedBanks || {})) {
+      if (Number.isInteger(bank) && bank >= 0 && bank <= 2) assignedBanks.set(id, bank);
+    }
+    for (const [id, pt] of Object.entries(snapshot.positions || {})) {
+      if (pt && Number.isFinite(pt.x) && Number.isFinite(pt.y)) positions.set(id, { x: pt.x, y: pt.y });
+    }
+    for (const [id, text] of Object.entries(snapshot.remarks || {})) {
+      if (typeof text === 'string' && text.trim()) nodeRemarks.set(id, text.trim());
+    }
+    for (const wire of project.wires) {
+      revealed.add(wire);
+      const custom = snapshot.wireColors?.[wireKey(wire)];
+      if (typeof custom === 'string' && /^#[0-9a-f]{6}$/i.test(custom)) wireCustomColors.set(wire, custom);
+    }
+    // Recover cleanly if an older autosave ever placed a non-controller (like a TFT shield) in nodes[0].
+    const currentMainDef = registry.get(project.nodes[0]?.type);
+    if (project.nodes[0] && !isControllerBoard(currentMainDef)) {
+      const displaced = project.nodes[0];
+      const displacedId = 'block' + (++sequence);
+      displaced.id = displacedId;
+      const isArduinoPart = /arduino|shield/i.test(currentMainDef?.name || '');
+      const replacementType = isArduinoPart && registry.get('adafruit-4806') ? 'adafruit-4806' : 'esp8266';
+      const replacement = makeNode('controller', replacementType, registry);
+      const rest = project.nodes.slice(1).filter(n => n.id !== 'power');
+      project.nodes = [replacement, displaced, ...rest];
+      project.wires = project.wires.filter(w => w.from !== 'controller' && w.to !== 'controller' && w.from !== 'power' && w.to !== 'power');
+      attachStarterPower(project, replacement);
+      revealed = new Set(project.wires);
+      assignedBanks.set('controller', 1);
+      assignedBanks.delete('power');
+      positions.delete('controller');
+      positions.delete('power');
+      message = 'Recovered main board to ' + caption(replacement, true);
+      scheduleAutosave();
+    }
+    if (project.wires.length) queueWireSnakes(project.wires);
+  }
+
+  const featuredBoardIds = ['esp8266', 'adafruit-4806', 'adafruit-191', 'adafruit-193', 'adafruit-5312', 'adafruit-5650', 'adafruit-4877'];
+
+  function isControllerBoard(def) {
+    if (!def || def.enabled === false) return false;
+    if (def.id === 'esp8266') return true;
+    if (!/^microcontroller/i.test(def.category || '')) return false;
+    if (/\b(shield|featherwing|bonnet|hat|cape|backpack|adapter)\b/i.test(def.name || '')) return false;
+    const pins = def.pins || [];
+    return pins.length >= 8 && pins.some(pin => pin.kind === 'power') &&
+      pins.filter(pin => pin.kind === 'bidirectional' || pin.kind === 'output').length >= 4;
+  }
+
+  function liveBoardRecommendation() {
+    if (mission !== workbench || !project?.nodes?.length) return null;
+    const ctrl = project.nodes[0];
+    const ctrlDef = registry.get(ctrl.type);
+    const peripherals = project.nodes.slice(1).filter(node => node.id !== 'power');
+    if (!peripherals.length) return null;
+
+    const isArduinoBoard = ['adafruit-4806', 'adafruit-191', 'adafruit-193', 'adafruit-883', 'adafruit-1498'].includes(ctrl.type);
+    const isFeatherBoard = /feather/i.test(ctrlDef?.name || '');
+
+    // Only recommend a swap for a genuine hard incompatibility on an unwired part (never swap for no reason).
+    const unwiredArduinoShield = peripherals.find(node => {
+      if (wiresFor(node.id).length) return false;
+      const def = registry.get(node.type);
+      return /\bshield\b/i.test(def?.name || '') && /arduino|uno|tft touch shield/i.test(`${def?.name || ''} ${def?.help || ''}`);
+    });
+    if (unwiredArduinoShield && !isArduinoBoard && isControllerBoard(registry.get('adafruit-4806'))) {
+      return {
+        boardId: 'adafruit-4806',
+        targetId: unwiredArduinoShield.id,
+        reason: 'Arduino shield needs 5 V Arduino Uno R3 headers'
+      };
+    }
+
+    const unwiredFeatherWing = peripherals.find(node =>
+      !wiresFor(node.id).length && /featherwing/i.test(registry.get(node.type)?.name || ''));
+    if (unwiredFeatherWing && !isFeatherBoard && isControllerBoard(registry.get('adafruit-5650'))) {
+      return {
+        boardId: 'adafruit-5650',
+        targetId: unwiredFeatherWing.id,
+        reason: 'FeatherWing plugs into a Feather main board'
+      };
+    }
+
+    return null;
+  }
+
+  function activeBoardRecommendation() {
+    if (boardSuggestion) {
+      const def = registry.get(boardSuggestion.boardId);
+      const stillPresent = !boardSuggestion.targetId || project?.nodes?.some(n => n.id === boardSuggestion.targetId);
+      if (def && isControllerBoard(def) && def.id !== project?.nodes?.[0]?.type && stillPresent) {
+        return boardSuggestion;
+      }
+      boardSuggestion = null;
+    }
+    return liveBoardRecommendation();
+  }
+
+  function controllerBoards() {
+    const priority = def => {
+      const idx = featuredBoardIds.indexOf(def.id);
+      return idx < 0 ? featuredBoardIds.length : idx;
+    };
+    return catalog.filter(isControllerBoard)
+      .sort((a, b) => priority(a) - priority(b) || (a.label || a.name).localeCompare(b.label || b.name));
+  }
+
+  function attachStarterPower(proj, controller) {
+    const ctrlPins = model.pins(proj, controller);
+    const isArduinoBarrel = ['adafruit-4806', 'adafruit-191', 'adafruit-193', 'adafruit-883', 'adafruit-1498'].includes(controller.type);
+    const supplyId = isArduinoBarrel ? 'adafruit-63' : 'pololu-1773';
+    const supplyDef = registry.get(supplyId);
+    if (!supplyDef || supplyDef.enabled === false) return [];
+    const powerPin = supplyDef.pins.findIndex(pin => pin.kind === 'power');
+    const gndPin = supplyDef.pins.findIndex(pin => pin.kind === 'ground');
+    const ctrlVin = ctrlPins.findIndex(pin => pin.kind === 'power-input' && /vin|5v/i.test(`${pin.id} ${pin.name}`));
+    const ctrlGnd = ctrlPins.findIndex(pin => pin.id === 'GND-L2') >= 0
+      ? ctrlPins.findIndex(pin => pin.id === 'GND-L2')
+      : ctrlPins.findIndex(pin => pin.kind === 'ground' || pin.kind === 'ground-input');
+    if (powerPin < 0 || gndPin < 0 || ctrlVin < 0 || ctrlGnd < 0) return [];
+    const power = makeNode('power', supplyId, registry);
+    proj.nodes.splice(1, 0, power);
+    const added = [];
+    const wPower = model.connection(proj, { id: 'power', pin: powerPin }, { id: controller.id, pin: ctrlVin });
+    if (wPower) { proj.wires.push(wPower); added.push(wPower); }
+    const wGround = model.connection(proj, { id: 'power', pin: gndPin }, { id: controller.id, pin: ctrlGnd });
+    if (wGround) { proj.wires.push(wGround); added.push(wGround); }
+    return added;
+  }
+
+  function createWorkbenchProject(boardType = 'esp8266') {
+    const controller = makeNode('controller', registry.get(boardType) ? boardType : 'esp8266', registry);
+    const proj = { name: 'Blockcraft', boards: [], nodes: [controller], wires: [] };
+    attachStarterPower(proj, controller);
+    return proj;
+  }
+
+  function swapMainBoard(boardType, { autoWireTarget = null, removeNodeId = null } = {}) {
+    if (mission !== workbench || waiting || proposal) return;
+    const def = registry.get(boardType);
+    if (!def || !isControllerBoard(def)) return;
+    const oldCtrlId = project.nodes[0]?.id || 'controller';
+    const removedIds = new Set([oldCtrlId, 'power']);
+    if (removeNodeId) removedIds.add(removeNodeId);
+    const keptNodes = project.nodes.filter(node => !removedIds.has(node.id));
+    const keptWires = project.wires.filter(wire => !removedIds.has(wire.from) && !removedIds.has(wire.to));
+    const nextController = makeNode('controller', boardType, registry);
+    const nextProject = { name: project.name || 'Blockcraft', boards: [], nodes: [nextController, ...keptNodes], wires: [...keptWires] };
+    const starterWires = attachStarterPower(nextProject, nextController);
+
+    project = nextProject;
+    boardSuggestion = null;
+    proposal = null;
+    missing = null;
+    lookup = null;
+    hotbarVersion = '';
+    selection = autoWireTarget && keptNodes.some(n => n.id === autoWireTarget) ? autoWireTarget : 'controller';
+    selectedPin = undefined;
+    assignedBanks.set('controller', 1);
+    assignedBanks.delete('power');
+    positions.delete('controller');
+    positions.delete('power');
+    if (removeNodeId) {
+      assignedBanks.delete(removeNodeId);
+      positions.delete(removeNodeId);
+      nodeRemarks.delete(removeNodeId);
+    }
+    revealed = new Set(project.wires);
+    if (starterWires.length) queueWireSnakes(starterWires, 'power');
+    message = 'Swapped main board to ' + caption(nextController, true);
+    updateView();
+    scheduleAutosave();
+    if (autoWireTarget && project.nodes.some(node => node.id === autoWireTarget)) {
+      void requestPinout(autoWireTarget);
+    }
+  }
+
+  function chooseMission(id, { reset = false, snapshot = null } = {}) {
     clearTimeout(searchLogTimer);
+    clearTimeout(autosaveTimer);
+    cancelLongPress();
+    closeBlockMenu();
+    cancelPanInertia();
+    cancelZoomAnimation();
+    stopAnimLoop();
+    renderedPaths = [];
+    if (dragFrame) {
+      cancelAnimationFrame(dragFrame);
+      dragFrame = 0;
+    }
+    if (panFrame) {
+      cancelAnimationFrame(panFrame);
+      panFrame = 0;
+    }
     positions.clear();
     drag = null;
     clickAfterDrag = null;
     pan = null;
+    pinch = null;
+    activeTouches.clear();
+    zoom = 1;
     viewport.classList.remove('panning');
-    mission = id;
-    surface.classList.toggle('centered-board', id === workbench);
+    const savedId = typeof id === 'string' && id.startsWith('saved:') ? id.slice('saved:'.length) : null;
+    const savedRecord = savedId ? savedDiagrams.get(savedId) : null;
+    const targetMission = savedRecord ? workbench : id;
+    mission = targetMission;
+    bankEls = [];
+    cardRecords.clear();
+    assignedBanks.clear();
+    nodeRemarks.clear();
+    wireCustomColors.clear();
+    wireColorCursor = 0;
+    wireTap = null;
+    viewport.classList.remove('wire-hover');
+    cards.clear();
+    pads.clear();
+    pinControls.clear();
+    surface.classList.toggle('centered-board', targetMission === workbench);
     selection = undefined;
     sequence = 0;
     hotbarVersion = '';
@@ -929,24 +2554,73 @@
     waiting = null;
     lookup = null;
     missing = null;
+    boardSuggestion = null;
     $('productUrl').value = '';
     message = '';
     revealed = new Set();
+    $('buildUses').open = false;
     $('pinDetails').open = false;
     $('partSearch').value = '';
-    $('partSearch').hidden = id !== workbench;
-    viewport.scrollTop = 0;
+    $('partSearch').hidden = targetMission !== workbench;
     gutterMinimums.fill(0);
     for (const style of gutterStyles) surface.style.removeProperty(style);
     hotbar.scrollLeft = 0;
-    project = id === workbench
-      ? { name: 'Blockcraft', boards: [], nodes: [makeNode('controller', 'esp8266', registry)], wires: [] }
-      : structuredClone(missions.get(id).project);
-    $('mission').value = id;
+    const restoreCandidate = snapshot || (targetMission === workbench && !reset ? readLocalAutosave() : null);
+    if (savedRecord && validSnapshot(savedRecord)) {
+      applyDiagramSnapshot(savedRecord);
+      message = 'Loaded · ' + savedRecord.name;
+    } else if (targetMission === workbench && !reset && restoreCandidate && validSnapshot(restoreCandidate)) {
+      applyDiagramSnapshot(restoreCandidate);
+    } else {
+      if (reset && targetMission === workbench) clearAutosave();
+      project = targetMission === workbench
+        ? createWorkbenchProject()
+        : structuredClone(missions.get(targetMission).project);
+      if (targetMission === workbench && project.wires.length) {
+        for (const wire of project.wires) revealed.add(wire);
+        queueWireSnakes(project.wires, 'power');
+      }
+    }
+    $('mission').value = savedRecord ? 'saved:' + savedRecord.id : targetMission;
     updateView();
-    viewport.scrollLeft = id === workbench ? (viewport.scrollWidth - viewport.clientWidth) / 2
-      : Math.max(0, blocks.getBoundingClientRect().left - surface.getBoundingClientRect().left);
+    syncSceneScale();
+    centerView(false);
     $('reset').disabled = false;
+    $('saveDiagram').disabled = false;
+    if (savedRecord) scheduleAutosave();
+  }
+
+  function rebuildMissionSelect() {
+    const current = $('mission').value;
+    const options = [element('option', 'Codex workbench')];
+    options[0].value = workbench;
+    if (savedDiagrams.size) {
+      const savedGroup = element('optgroup');
+      savedGroup.label = 'Saved diagrams';
+      for (const item of savedDiagrams.values()) {
+        const option = element('option', item.name);
+        option.value = 'saved:' + item.id;
+        savedGroup.append(option);
+      }
+      options.push(savedGroup);
+    }
+    if (missions.size) {
+      const demoGroup = element('optgroup');
+      demoGroup.label = 'Examples';
+      for (const item of missions.values()) {
+        const option = element('option', item.name);
+        option.value = item.id;
+        demoGroup.append(option);
+      }
+      options.push(demoGroup);
+    }
+    $('mission').replaceChildren(...options);
+    $('mission').disabled = false;
+    if (current && [...$('mission').options].some(opt => opt.value === current)) {
+      $('mission').value = current;
+    } else if (mission) {
+      $('mission').value = mission;
+    }
   }
 
   function loadDemos(templates = []) {
@@ -957,16 +2631,7 @@
       } catch { return false; }
     });
     missions = new Map(available.map(item => [item.id, item]));
-    const options = [element('option', 'Codex workbench')];
-    options[0].value = workbench;
-    for (const item of missions.values()) {
-      const option = element('option', item.name);
-      option.value = item.id;
-      options.push(option);
-    }
-    $('mission').replaceChildren(...options);
-    $('mission').disabled = false;
-    if (mission) $('mission').value = mission;
+    rebuildMissionSelect();
   }
 
   function updateCatalog(definitions, liveIds) {
@@ -1084,13 +2749,22 @@
     demos = saved.templates;
     starterDefinitions = new Map(saved.definitions.map(def => [def.id, def]));
     if (local) {
-      const [components, templates] = await Promise.allSettled([
+      const [components, templates, , diagramsRes, autosaveRes] = await Promise.allSettled([
         fetchCatalog(),
         getJSON('/api/templates', timeout(5000)),
-        checkBridge()
+        checkBridge(),
+        getJSON('/api/pinout/diagrams', timeout(5000)),
+        getJSON('/api/pinout/autosave', timeout(5000))
       ]);
       if (components.value) applyLiveCatalog(components.value);
       else updateCatalog(saved.definitions);
+      for (const item of readLocalSavedList()) if (item?.id) savedDiagrams.set(item.id, item);
+      for (const item of diagramsRes.value?.diagrams || []) if (item?.id) savedDiagrams.set(item.id, item);
+      const diskAuto = autosaveRes.value?.diagram || null;
+      const browserAuto = readLocalAutosave();
+      initialAutosave = (diskAuto && browserAuto)
+        ? (String(diskAuto.savedAt || '') >= String(browserAuto.savedAt || '') ? diskAuto : browserAuto)
+        : (diskAuto || browserAuto);
       loadDemos(templates.value?.templates);
       const checkCatalog = () => {
         if (!document.hidden) void refreshLiveCatalog().catch(() => {});
@@ -1099,14 +2773,23 @@
       document.addEventListener('visibilitychange', checkCatalog);
     } else {
       updateCatalog(saved.definitions);
+      for (const item of readLocalSavedList()) if (item?.id) savedDiagrams.set(item.id, item);
+      initialAutosave = readLocalAutosave();
       loadDemos();
       void checkBridge();
     }
-    chooseMission(bridgeReady ? workbench : missions.keys().next().value || workbench);
+    const startId = bridgeReady ? workbench : missions.keys().next().value || workbench;
+    chooseMission(startId, { snapshot: startId === workbench ? initialAutosave : null });
   }
 
   $('mission').addEventListener('change', event => chooseMission(event.target.value));
-  $('buildUses').addEventListener('toggle', renderUseImage);
+  $('buildUses').addEventListener('toggle', () => {
+    if ($('buildUses').open) $('pinDetails').open = false;
+    renderUseImage();
+  });
+  $('pinDetails').addEventListener('toggle', () => {
+    if ($('pinDetails').open) $('buildUses').open = false;
+  });
   $('useImage').addEventListener('error', event => {
     const url = event.currentTarget.getAttribute('src');
     if (useImages.get(project)?.url !== url) return;
@@ -1114,7 +2797,11 @@
     renderUseImage();
   });
   $('generateUseImage').addEventListener('click', () => void requestUseImage());
-  $('reset').addEventListener('click', () => chooseMission(mission));
+  $('saveDiagram').addEventListener('click', () => void saveNamedDiagram());
+  $('reset').addEventListener('click', () => chooseMission(mission, { reset: true }));
+  $('zoomIn').addEventListener('click', () => animateZoomTo(zoom * 1.2));
+  $('zoomOut').addEventListener('click', () => animateZoomTo(zoom / 1.2));
+  $('zoomReset').addEventListener('click', () => animateZoomTo(1, true));
   $('partSearch').addEventListener('input', () => {
     if (lookup && !lookup.target && lookup.name.toLowerCase() !== $('partSearch').value.trim().toLowerCase()) lookup = null;
     renderHotbar();
@@ -1127,13 +2814,26 @@
   $('connect').addEventListener('click', checkBridge);
   const resizeCanvas = new ResizeObserver(() => {
     const width = viewport.clientWidth;
+    const height = viewport.clientHeight;
     if (width && width !== viewWidth) {
       viewWidth = width;
       surface.style.setProperty('--viewport-width', width + 'px');
     }
+    if (height && height !== viewHeight) {
+      viewHeight = height;
+      surface.style.setProperty('--viewport-height', height + 'px');
+    }
+    syncSceneScale();
     scheduleDraw();
   });
   resizeCanvas.observe(surface);
   resizeCanvas.observe(viewport);
+  document.addEventListener('keydown', event => {
+    if (event.key === 'Escape') closeBlockMenu();
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) stopAnimLoop();
+    else ensureAnimLoop();
+  });
   void boot().catch(error => { $('progress').textContent = 'Could not load the Canvas circuits. ' + error.message; });
 })();

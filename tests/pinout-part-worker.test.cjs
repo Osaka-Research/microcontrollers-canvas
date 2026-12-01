@@ -92,3 +92,54 @@ test('Codex lookup claims a catalog miss once and hands a supplier match to the 
   assert.equal(scraper.missingParts()[0].lookupStatus, 'submitted');
   assert.equal(scraper.missingParts()[0].scraperStatus, 'found');
 });
+
+test('Gemini missing-part search parses agy JSON output, submits supplier match, and supports retry/status', async t => {
+  const { writeFileSync, chmodSync } = require('node:fs');
+  const { createPartScraper } = await import('../scripts/pinout-part-worker.mjs');
+  const { searchWithGemini, parseAgySearchOutput, runMissingParts } = await import('../scripts/find-missing-catalog-parts.mjs');
+  const dir = mkdtempSync(join(tmpdir(), 'mcc-gemini-missing-test-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  assert.deepEqual(
+    parseAgySearchOutput('log line\n{"structured_output":{"url":"https://www.adafruit.com/product/4007","reason":"RCWL-1601 3V/5V ultrasonic sensor"}}\n'),
+    { url: 'https://www.adafruit.com/product/4007', reason: 'RCWL-1601 3V/5V ultrasonic sensor' }
+  );
+
+  const mockAgy = join(dir, 'mock-agy.mjs');
+  writeFileSync(mockAgy, `#!/usr/bin/env node
+console.log(JSON.stringify({ structured_output: { url: 'https://www.adafruit.com/product/4007', reason: 'Adafruit RCWL-1601 verified via search_web' } }));
+`);
+  chmodSync(mockAgy, 0o755);
+
+  let updated = false;
+  const scraper = createPartScraper({
+    databasePath: join(dir, 'catalog.sqlite'), rootDir: dir,
+    getCatalog: async () => updated ? [{ id: 'adafruit-4007', productUrl: 'https://www.adafruit.com/product/4007' }] : [],
+    onCatalogChanged: () => { updated = true; },
+    runProduct: async product => {
+      assert.equal(product.vendor, 'adafruit');
+      assert.equal(product.productId, '4007');
+      return { compatible: 1 };
+    }
+  });
+  scraper.recordMissing('Adafruit RCWL-1601 3V ultrasonic sensor', { source: 'pinout', target: 'HC-SR04' });
+  const beforeStats = scraper.queueStats();
+  assert.equal(beforeStats.totalMissing, 1);
+  assert.equal(beforeStats.pendingLookup, 1);
+
+  await runMissingParts({
+    scraper,
+    lookup: entry => searchWithGemini(entry, { agyBin: mockAgy, rootDir: dir }),
+    log() {}
+  });
+  assert.equal(scraper.missingParts()[0].lookupStatus, 'submitted');
+  assert.equal(scraper.missingParts()[0].scraperStatus, 'found');
+  assert.equal(scraper.missingParts()[0].partId, 'adafruit-4007');
+
+  // Verify resetLookups clears failed lookups for retry.
+  scraper.recordMissing('Unmatched part XYZ', { source: 'search' });
+  await runMissingParts({ scraper, lookup: async () => ({ url: '', reason: 'None found' }), log() {} });
+  assert.equal(scraper.queueStats().lookups.no_match, 1);
+  assert.equal(scraper.resetLookups({ retryNoMatch: true }), 1);
+  assert.equal(scraper.queueStats().pendingLookup, 1);
+});

@@ -96,6 +96,128 @@ test('unsupported paths can return a suggested part without adding wires', () =>
   assert.deepEqual(result.addedWires, []);
 });
 
+test('HC-SR04 routes safely via bidirectional level shifter, STEMMA QT/VBAT alternate power pins are allowed, and ground ties active-low drive-input', t => {
+  const previous = registry.all();
+  t.after(() => registry.replace(previous));
+  const shifter = {
+    id: 'test-shifter', name: '4-ch Level Shifter', renderer: 'generic',
+    pins: [
+      { id: 'hv', name: 'HV', kind: 'power-input' },
+      { id: 'lv', name: 'LV', kind: 'power-input' },
+      { id: 'gnd', name: 'GND', kind: 'ground-input' },
+      { id: 'b1', name: 'B1', kind: 'bidirectional' },
+      { id: 'a1', name: 'A1', kind: 'bidirectional' }
+    ]
+  };
+  const qtSensor = {
+    id: 'test-qt-sensor', name: 'QT Sensor', renderer: 'generic',
+    pins: [
+      { id: 'vin', name: 'VIN', kind: 'power-input' },
+      { id: 'qt_l_vin', name: 'STEMMA QT Left VIN', kind: 'power-input' },
+      { id: 'vbat', name: 'VBAT', kind: 'power-input' },
+      { id: 'gnd', name: 'GND', kind: 'ground-input' },
+      { id: 'oe', name: 'OE', kind: 'drive-input' },
+      { id: 'sda', name: 'SDA', kind: 'bidirectional' }
+    ]
+  };
+  registry.replace([...previous, shifter, qtSensor]);
+
+  // 1. HC-SR04 safely wired through a dual-rail level shifter passes with zero warnings.
+  const baseUltra = workbench('ultrasonic', 'battery');
+  const batPins = registry.get('battery').pins;
+  const batPos = batPins.find(p => p.kind === 'power').id;
+  const batNeg = batPins.find(p => p.kind === 'ground').id;
+  const safeUltra = applyPlan(baseUltra, 'target0', {
+    summary: 'Level-shift HC-SR04 ECHO from 5 V to 3.3 V.',
+    parts: [{ id: 'support1', type: 'test-shifter' }],
+    directions: [
+      { node: 'controller', pin: 'D2', kind: 'input' },
+      { node: 'support1', pin: 'b1', kind: 'input' },
+      { node: 'support1', pin: 'a1', kind: 'output' }
+    ],
+    wires: [
+      wire('controller', 'D1', 'target0', 'trig'),
+      wire('target0', 'echo', 'support1', 'b1'),
+      wire('support1', 'a1', 'controller', 'D2'),
+      wire('target1', batPos, 'target0', 'vcc'),
+      wire('target1', batPos, 'support1', 'hv'),
+      wire('controller', '3V3-R', 'support1', 'lv'),
+      wire('target1', batNeg, 'target0', 'gnd'),
+      wire('target1', batNeg, 'support1', 'gnd'),
+      wire('controller', 'GND-R', 'target1', batNeg)
+    ]
+  }, registry, model);
+  assert.equal(model.valid(safeUltra.project), true);
+
+  // Missing second distinct rail (LV) on dual-rail shifter must still be rejected.
+  assert.throws(() => applyPlan(baseUltra, 'target0', {
+    summary: 'Missing LV rail.',
+    parts: [{ id: 'support1', type: 'test-shifter' }],
+    directions: [
+      { node: 'controller', pin: 'D2', kind: 'input' },
+      { node: 'support1', pin: 'b1', kind: 'input' },
+      { node: 'support1', pin: 'a1', kind: 'output' }
+    ],
+    wires: [
+      wire('controller', 'D1', 'target0', 'trig'),
+      wire('target0', 'echo', 'support1', 'b1'),
+      wire('support1', 'a1', 'controller', 'D2'),
+      wire('target1', batPos, 'target0', 'vcc'),
+      wire('target1', batPos, 'support1', 'hv'),
+      wire('target1', batNeg, 'target0', 'gnd'),
+      wire('target1', batNeg, 'support1', 'gnd'),
+      wire('controller', 'GND-R', 'target1', batNeg)
+    ]
+  }, registry, model), /Required terminal .*lv \(power-input\) is unwired/);
+
+  // 2. Alternate STEMMA QT / VBAT power pins do not block wiring, and GND ties active-low drive-input OE.
+  const baseQt = workbench('test-qt-sensor');
+  const qtWired = applyPlan(baseQt, 'target0', {
+    summary: 'Power sensor via VIN and tie active-low OE to GND.',
+    parts: [],
+    directions: [{ node: 'target0', pin: 'sda', kind: 'input' }],
+    wires: [
+      wire('controller', '3V3-R', 'target0', 'vin'),
+      wire('controller', 'GND-R', 'target0', 'gnd'),
+      wire('controller', 'GND-R2', 'target0', 'oe'),
+      wire('controller', 'D1', 'target0', 'sda')
+    ]
+  }, registry, model);
+  assert.equal(model.valid(qtWired.project), true);
+});
+
+test('resistive sensor voltage divider (eTape + 560 ohm resistor to 3V3, A0, and GND) validates cleanly', t => {
+  const previous = registry.all();
+  t.after(() => registry.replace(previous));
+  const initialCatalog = require('../scripts/initial-component-catalog.cjs');
+  const resistorDef = initialCatalog.find(c => c.id === 'resistor');
+  const eTape = {
+    id: 'test-etape', name: '12" eTape Liquid Level Sensor + extras', renderer: 'generic',
+    pins: [
+      { id: 'pin1', name: 'Pin 1 — Rref', kind: 'passive-signal' },
+      { id: 'pin2', name: 'Pin 2 — Rsense', kind: 'passive-signal' },
+      { id: 'pin3', name: 'Pin 3 — Rsense', kind: 'passive-signal' },
+      { id: 'pin4', name: 'Pin 4 — Rref', kind: 'passive-signal' }
+    ]
+  };
+  registry.replace([...previous.filter(d => d.id !== 'resistor'), resistorDef, eTape]);
+
+  const base = workbench('test-etape');
+  const wired = applyPlan(base, 'target0', {
+    summary: 'Build a 3.3 V voltage divider with a 560 ohm resistor and read the junction on A0.',
+    parts: [{ id: 'support1', type: 'resistor', ohms: 560 }],
+    directions: [],
+    wires: [
+      wire('controller', '3V3-R', 'support1', 'a'),
+      wire('support1', 'b', 'controller', 'A0'),
+      wire('support1', 'b', 'target0', 'pin3'),
+      wire('controller', 'GND-R', 'target0', 'pin2')
+    ]
+  }, registry, model);
+  assert.equal(model.valid(wired.project), true);
+  assert.equal(wired.additions[0].ohms, 560);
+});
+
 test('bundled game circuits are valid Canvas projects', () => {
   assert.equal(templates.length, 3);
   for (const template of templates) assert.equal(model.valid(template.project), true, template.id);
@@ -144,4 +266,55 @@ test('Nano Banana requests JPEG and caches the returned circuit image', async t 
   fetchMock.mock.mockImplementation(async () =>
     Response.json({ error: { message: 'Rate limit exceeded (limit: 0 input tokens per minute on Free Tier).' } }, { status: 429 }));
   await assert.rejects(images.request({ ...scene, title: 'Different rover' }), { code: 'NANO_BANANA_QUOTA' });
+});
+
+test('two-resistor voltage divider validates cleanly while breadboard power-ground shorts remain blocked', () => {
+  const base = {
+    name: 'Divider',
+    boards: [],
+    nodes: [makeNode('controller', 'esp8266', registry), makeNode('power', 'battery', registry), makeNode('sonar', 'ultrasonic', registry)],
+    wires: []
+  };
+  const batPins = registry.get('battery').pins;
+  const batPos = batPins.find(p => p.kind === 'power').id;
+  const batNeg = batPins.find(p => p.kind === 'ground').id;
+  const plan = {
+    summary: 'Divide 5 V echo signal with a 1 kΩ / 2 kΩ resistor divider.',
+    parts: [
+      { id: 'support1', type: 'resistor', ohms: 1000 },
+      { id: 'support2', type: 'resistor', ohms: 2000 }
+    ],
+    directions: [
+      { node: 'controller', pin: 'D1', kind: 'output' },
+      { node: 'controller', pin: 'D2', kind: 'input' }
+    ],
+    wires: [
+      { from: { node: 'power', pin: batPos }, to: { node: 'sonar', pin: 'vcc' } },
+      { from: { node: 'power', pin: batNeg }, to: { node: 'controller', pin: 'GND-L2' } },
+      { from: { node: 'controller', pin: 'D1' }, to: { node: 'sonar', pin: 'trig' } },
+      { from: { node: 'sonar', pin: 'echo' }, to: { node: 'support1', pin: 'a' } },
+      { from: { node: 'support1', pin: 'b' }, to: { node: 'support2', pin: 'a' } },
+      { from: { node: 'support2', pin: 'b' }, to: { node: 'controller', pin: 'GND-L2' } },
+      { from: { node: 'support1', pin: 'b' }, to: { node: 'controller', pin: 'D2' } },
+      { from: { node: 'controller', pin: 'GND-L2' }, to: { node: 'sonar', pin: 'gnd' } }
+    ]
+  };
+  const applied = applyPlan(base, 'sonar', plan, registry, model);
+  assert.equal(applied.additions.length, 2);
+  assert.equal(model.valid(applied.project), true);
+
+  // Confirm two active GPIO outputs driving the same resistor net is still rejected as a short.
+  const shortProj = {
+    name: 'Short',
+    boards: [],
+    nodes: [makeNode('controller', 'esp8266', registry), makeNode('r1', 'resistor', registry)],
+    wires: []
+  };
+  const d1 = model.pins(shortProj, shortProj.nodes[0]).findIndex(p => p.id === 'D1');
+  const d2 = model.pins(shortProj, shortProj.nodes[0]).findIndex(p => p.id === 'D2');
+  const w1 = model.connection(shortProj, { id: 'controller', pin: d1 }, { id: 'r1', pin: 0 });
+  assert.ok(w1);
+  shortProj.wires.push(w1);
+  const w2 = model.connection(shortProj, { id: 'controller', pin: d2 }, { id: 'r1', pin: 1 });
+  assert.equal(w2, null);
 });

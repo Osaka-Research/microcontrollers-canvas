@@ -143,7 +143,7 @@ test('WebSerialFlasher SLIP framing, ESP8266 ROM bootloader flash, and MicroPyth
 });
 
 test('NodeMCU inspector renders Web Serial USB controls and connects cleanly', async () => {
-  const dom = new JSDOM(fs.readFileSync('dist/index.html', 'utf8'), { url: 'http://127.0.0.1:4173', runScripts: 'outside-only' });
+  const dom = new JSDOM(fs.readFileSync('dist/canvas.html', 'utf8'), { url: 'http://127.0.0.1:4173', runScripts: 'outside-only' });
   const w = dom.window;
   w.requestAnimationFrame = () => 0;
   w.cancelAnimationFrame = () => {};

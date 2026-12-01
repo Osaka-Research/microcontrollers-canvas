@@ -1,6 +1,9 @@
 /* Blockcraft's 2D workbench. All wire endpoints come from the Canvas model. */
 (() => {
   'use strict';
+  const pinoutDataUrl = document.currentScript?.src
+    ? new URL('pinout-data.json', document.currentScript.src).href
+    : 'game/pinout-data.json';
   const $ = id => document.getElementById(id);
   const registry = window.ComponentRegistry;
   const model = RobotModel;
@@ -31,6 +34,7 @@
   const SAVED_LIST_KEY = 'mcc-blockcraft-pinout-saved-v1';
   let project;
   let mission;
+  let activeMissionKey = workbench;
   let selection;
   let selectedPin;
   let bridgeReady = false;
@@ -90,6 +94,9 @@
   const wireCustomColors = new Map();
   let wireColorCursor = 0;
   let wireTap = null;
+  let wireDrag = null;
+  let wireDragFrame = 0;
+  let ignorePinClickUntil = 0;
   let longPress = null;
   let activeMenu = null;
 
@@ -427,6 +434,8 @@
       const side = pinSide(pin, pinIndex, pins.length, Number(bank === 0));
       const pinLabel = pin.gpio == null ? pin.name : pin.name + ' · GPIO' + pin.gpio;
       const control = button(pin.name, 'pin ' + colorOf(pin), () => choose(node.id, pinIndex));
+      control.dataset.node = node.id;
+      control.dataset.pin = String(pinIndex);
       control.disabled = staged;
       control.title = pinLabel + (pin.note ? ' · ' + pin.note : '');
       control.setAttribute('aria-label', caption(node) + ', ' + pinLabel + (pin.id !== pin.name ? ' (' + pin.id + ')' : ''));
@@ -498,6 +507,7 @@
     }
 
     let structureChanged = false;
+    const newlyMounted = [];
     nodes.forEach((node, index) => {
       const bank = placement?.get(node.id) ?? index % 2;
       const staged = index >= project.nodes.length;
@@ -508,12 +518,14 @@
         return;
       }
       structureChanged = true;
-      const record = buildCardRecord(node, bank, staged, wired, hadMountedCards && !existing);
+      const isFresh = !existing;
+      const record = buildCardRecord(node, bank, staged, wired, hadMountedCards && isFresh);
       record.key = key;
       if (existing) {
         existing.card.replaceWith(record.card);
       } else {
         bankEls[bank].append(record.card);
+        if (!positions.has(node.id)) newlyMounted.push(node.id);
       }
       cardRecords.set(node.id, record);
       cards.set(node.id, record.card);
@@ -525,6 +537,7 @@
     if (structureChanged) {
       syncSceneScale();
       applySavedPositions();
+      if (newlyMounted.length && (hadMountedCards || positions.size)) avoidOverlapForNewCards(newlyMounted);
     }
     scheduleDraw();
   }
@@ -643,7 +656,20 @@
       const source = project.nodes.find(item => item.id === wire.from);
       const target = project.nodes.find(item => item.id === wire.to);
       const labels = [titleFor(source) + ' ' + pinDescription(source, wire.pin), titleFor(target) + ' ' + pinDescription(target, wire.toPin ?? 0)];
-      list.append(element('li', labels.join(' ↔ '), model.wireRole(project, wire)));
+      const item = element('li', '', model.wireRole(project, wire));
+      const row = element('span', '', 'wire-item-row');
+      row.append(element('span', labels.join(' ↔ ')));
+      if (mission === workbench) {
+        const rm = button('×', 'wire-remove', event => {
+          event.stopPropagation();
+          removeWire(wire);
+        });
+        rm.title = 'Remove wire';
+        rm.setAttribute('aria-label', 'Remove wire ' + labels.join(' to '));
+        row.append(rm);
+      }
+      item.append(row);
+      list.append(item);
     }
     if (list.childElementCount) details.append(list);
     else details.append(element('p', pin?.kind === 'reserved' ? 'Reserved terminal.' : 'No route drawn for this selection.'));
@@ -668,8 +694,8 @@
       const onlyStarterPower = project.nodes.length === 2 && project.nodes[1]?.id === 'power';
       const boardName = caption(project.nodes[0], true);
       text = onlyStarterPower
-        ? boardName + ' powered · Tap a part below to add it'
-        : revealed.size ? tally + ' drawn' : 'Tap a part below to wire its pinout';
+        ? boardName + ' powered · Tap a part below or drag pins to wire'
+        : revealed.size ? tally + ' drawn · Drag between pins to wire' : 'Tap a part below or drag between pins to wire';
     }
     if (waiting) text = 'Codex is finding pins for ' + caption(project.nodes.find(node => node.id === waiting.id), true) + '…';
     if (proposal) {
@@ -877,8 +903,75 @@
     card.classList.add('moved');
   }
 
+  function ensureSceneHeight(minHeight) {
+    const needed = Math.ceil(minHeight);
+    if (needed > surface.offsetHeight) {
+      surface.style.setProperty('--scene-min-height', needed + 'px');
+      syncSceneScale();
+    }
+  }
+
+  function rectsOverlap(a, b, gap = 24) {
+    return a.left < b.right + gap && a.right + gap > b.left &&
+      a.top < b.bottom + gap && a.bottom + gap > b.top;
+  }
+
+  function avoidOverlapForNewCards(newIds) {
+    if (!newIds.length) return;
+    const width = surface.offsetWidth;
+    if (!width) return;
+    const scene = surface.getBoundingClientRect();
+    const invZoom = 1 / zoom;
+    const newSet = new Set(newIds);
+    const placed = [];
+    for (const [id, card] of cards) {
+      if (newSet.has(id)) continue;
+      const box = card.getBoundingClientRect();
+      placed.push({
+        left: (box.left - scene.left) * invZoom,
+        top: (box.top - scene.top) * invZoom,
+        right: (box.right - scene.left) * invZoom,
+        bottom: (box.bottom - scene.top) * invZoom
+      });
+    }
+    const gap = 28;
+    const inset = clearance + 5;
+    for (const id of newIds) {
+      const card = cards.get(id);
+      if (!card) continue;
+      const box = card.getBoundingClientRect();
+      const w = box.width * invZoom;
+      const h = box.height * invZoom;
+      let x = Math.max(inset, Math.min((box.left - scene.left) * invZoom, width - w - inset));
+      let y = Math.max(inset, (box.top - scene.top) * invZoom);
+      let candidate = { left: x, top: y, right: x + w, bottom: y + h };
+      let shifted = false;
+      for (let tries = 0; tries < 40; tries++) {
+        const blocker = placed.find(other => rectsOverlap(candidate, other, gap));
+        if (!blocker) break;
+        shifted = true;
+        y = blocker.bottom + gap;
+        candidate = { left: x, top: y, right: x + w, bottom: y + h };
+      }
+      if (shifted) {
+        ensureSceneHeight(y + h + 160);
+        placeCard(card, { x, y });
+        positions.set(id, { x, y });
+      }
+      placed.push(candidate);
+    }
+  }
+
   function applySavedPositions() {
     if (!positions.size) return;
+    let maxNeededHeight = 0;
+    for (const [id, point] of positions) {
+      const card = cards.get(id);
+      if (!card) continue;
+      const h = card.getBoundingClientRect().height / zoom;
+      if (point.y + h + 120 > maxNeededHeight) maxNeededHeight = point.y + h + 120;
+    }
+    if (maxNeededHeight > surface.offsetHeight) ensureSceneHeight(maxNeededHeight);
     const width = surface.offsetWidth;
     const height = surface.offsetHeight;
     if (!width || !height) return;
@@ -1233,9 +1326,331 @@
     activeMenu = { nodeId, card, menu };
   }
 
+  function canTogglePinDirection(node, pinIndex) {
+    if (!node) return false;
+    if (project.wires.some(w => (w.from === node.id && w.pin === pinIndex) || (w.to === node.id && (w.toPin ?? 0) === pinIndex))) {
+      return false;
+    }
+    const defPin = registry.get(node.type)?.pins?.[pinIndex];
+    if (!defPin || defPin.kind === 'reserved') return false;
+    return defPin.kind === 'bidirectional' || (node.type === 'esp8266' && defPin.gpio != null);
+  }
+
+  function tryConnectionWithChanges(from, to, changes) {
+    if (!changes.length) {
+      const wire = model.connection(project, from, to);
+      return wire ? { wire, existing: false, changes: [] } : null;
+    }
+    const overrides = new Map();
+    for (const change of changes) {
+      const baseNode = project.nodes.find(n => n.id === change.nodeId);
+      if (!baseNode) return null;
+      const clone = overrides.get(change.nodeId) || {
+        ...baseNode,
+        pinDirections: (baseNode.pinDirections || model.pins(project, baseNode).map(p => p.kind)).slice()
+      };
+      clone.pinDirections[change.pinIndex] = change.kind;
+      overrides.set(change.nodeId, clone);
+    }
+    const testProject = {
+      ...project,
+      nodes: project.nodes.map(n => overrides.get(n.id) || n)
+    };
+    const wire = model.connection(testProject, from, to);
+    return wire ? { wire, existing: false, changes } : null;
+  }
+
+  function planManualConnection(from, to) {
+    if (!project || !from || !to || from.id === to.id) return null;
+    if (mission !== workbench) {
+      const match = project.wires.find(w =>
+        (w.from === from.id && w.pin === from.pin && w.to === to.id && (w.toPin ?? 0) === to.pin) ||
+        (w.from === to.id && w.pin === to.pin && w.to === from.id && (w.toPin ?? 0) === from.pin));
+      if (match) return { wire: match, existing: true, changes: [] };
+    }
+    const direct = tryConnectionWithChanges(from, to, []);
+    if (direct) return direct;
+    const nodeA = project.nodes.find(n => n.id === from.id);
+    const nodeB = project.nodes.find(n => n.id === to.id);
+    const toggleA = canTogglePinDirection(nodeA, from.pin);
+    const toggleB = canTogglePinDirection(nodeB, to.pin);
+    const flip = k => k === 'input' ? 'output' : 'input';
+    if (toggleA) {
+      const nextA = flip(model.kind(project, nodeA, from.pin));
+      const res = tryConnectionWithChanges(from, to, [{ nodeId: from.id, pinIndex: from.pin, kind: nextA }]);
+      if (res) return res;
+    }
+    if (toggleB) {
+      const nextB = flip(model.kind(project, nodeB, to.pin));
+      const res = tryConnectionWithChanges(from, to, [{ nodeId: to.id, pinIndex: to.pin, kind: nextB }]);
+      if (res) return res;
+    }
+    if (toggleA && toggleB) {
+      const nextA = flip(model.kind(project, nodeA, from.pin));
+      const nextB = flip(model.kind(project, nodeB, to.pin));
+      const res = tryConnectionWithChanges(from, to, [
+        { nodeId: from.id, pinIndex: from.pin, kind: nextA },
+        { nodeId: to.id, pinIndex: to.pin, kind: nextB }
+      ]);
+      if (res) return res;
+    }
+    return null;
+  }
+
+  function clearWireHighlights() {
+    viewport.classList.remove('wire-dragging');
+    for (const controls of pinControls.values()) {
+      for (const control of controls) {
+        if (!control) continue;
+        control.classList.remove('wire-source', 'wire-compatible', 'wire-target', 'wire-invalid');
+      }
+    }
+  }
+
+  function highlightCompatiblePins(from) {
+    clearWireHighlights();
+    viewport.classList.add('wire-dragging');
+    const sourceControl = pinControls.get(from.id)?.[from.pin];
+    sourceControl?.classList.add('wire-source');
+    for (const [nodeId, controls] of pinControls) {
+      if (nodeId === from.id) continue;
+      for (let pinIndex = 0; pinIndex < controls.length; pinIndex++) {
+        const control = controls[pinIndex];
+        if (!control || control.disabled || control.classList.contains('reserved')) continue;
+        if (planManualConnection(from, { id: nodeId, pin: pinIndex })) {
+          control.classList.add('wire-compatible');
+        }
+      }
+    }
+  }
+
+  function findPinTarget(clientX, clientY, from, pointerType) {
+    const hit = document.elementFromPoint?.(clientX, clientY);
+    const direct = hit?.closest('.pin:not(:disabled)');
+    if (direct && direct.dataset.node && direct.dataset.pin !== undefined) {
+      const id = direct.dataset.node;
+      const pin = Number(direct.dataset.pin);
+      if (id !== from.id || pin !== from.pin) {
+        const plan = direct.classList.contains('reserved') ? null : planManualConnection(from, { id, pin });
+        return { id, pin, control: direct, plan };
+      }
+      return null;
+    }
+    const radius = pointerType === 'touch' ? 30 : 20;
+    let best = null;
+    let bestDist = radius;
+    for (const [nodeId, controls] of pinControls) {
+      if (nodeId === from.id) continue;
+      const nodePads = pads.get(nodeId);
+      for (let pinIndex = 0; pinIndex < controls.length; pinIndex++) {
+        const control = controls[pinIndex];
+        if (!control || control.disabled || control.classList.contains('reserved')) continue;
+        const anchor = nodePads?.[pinIndex]?.pad || control;
+        const r = anchor.getBoundingClientRect();
+        const cx = r.left + r.width / 2;
+        const cy = r.top + r.height / 2;
+        const dist = Math.hypot(clientX - cx, clientY - cy);
+        if (dist >= bestDist) continue;
+        const plan = planManualConnection(from, { id: nodeId, pin: pinIndex });
+        if (!plan) continue;
+        bestDist = dist;
+        best = { id: nodeId, pin: pinIndex, control, plan };
+      }
+    }
+    return best;
+  }
+
+  function removeWire(wire) {
+    if (!project || !wire) return;
+    const label = wireRouteLabel(wire);
+    project = { ...project, wires: project.wires.filter(item => item !== wire) };
+    revealed.delete(wire);
+    wireCustomColors.delete(wire);
+    wireAnimations.delete(wire);
+    snakeBursts.delete(wire);
+    message = 'Removed ' + label;
+    updateView();
+    scheduleAutosave();
+  }
+
+  function commitManualConnection(plan) {
+    if (!plan || !plan.wire) return;
+    if (plan.existing) {
+      const wasHidden = !revealed.has(plan.wire);
+      revealed.add(plan.wire);
+      if (wasHidden) queueWireSnakes([plan.wire]);
+      else snakeBursts.set(plan.wire, { start: performance.now(), reverse: false });
+      message = wireRouteLabel(plan.wire);
+      updateView();
+      return;
+    }
+    const previousWarnings = new Set(model.diagnostics(project).map(item => item.nodeId + ':' + item.title));
+    for (const change of plan.changes) {
+      const node = project.nodes.find(n => n.id === change.nodeId);
+      if (!node) continue;
+      node.pinDirections ??= model.pins(project, node).map(item => item.kind);
+      node.pinDirections[change.pinIndex] = change.kind;
+    }
+    const wire = plan.wire;
+    const same = project.wires.find(w =>
+      w.from === wire.from && w.pin === wire.pin && w.to === wire.to && (w.toPin ?? 0) === (wire.toPin ?? 0));
+    if (same) {
+      revealed.add(same);
+      snakeBursts.set(same, { start: performance.now(), reverse: false });
+      message = 'Already connected: ' + wireRouteLabel(same);
+      updateView();
+      return;
+    }
+    if (project.wires.length >= 600) {
+      message = 'Maximum 600 wires reached.';
+      updateStatus();
+      return;
+    }
+    const key = model.attachmentKey(project, wire);
+    const replaced = project.wires.filter(w => model.attachmentKey(project, w) === key);
+    for (const old of replaced) {
+      revealed.delete(old);
+      wireCustomColors.delete(old);
+      wireAnimations.delete(old);
+      snakeBursts.delete(old);
+    }
+    project = {
+      ...project,
+      wires: [...project.wires.filter(w => model.attachmentKey(project, w) !== key), wire]
+    };
+    revealed.add(wire);
+    queueWireSnakes([wire]);
+    const newIssue = model.diagnostics(project).find(item =>
+      !previousWarnings.has(item.nodeId + ':' + item.title) && item.severity === 'warning');
+    selection = wire.to;
+    selectedPin = undefined;
+    message = newIssue ? '⚠ ' + newIssue.title + ' — ' + newIssue.detail : 'Connected ' + wireRouteLabel(wire);
+    updateView();
+    scheduleAutosave();
+  }
+
+  function cancelWireDrag() {
+    if (wireDragFrame) {
+      cancelAnimationFrame(wireDragFrame);
+      wireDragFrame = 0;
+    }
+    if (!wireDrag) return;
+    const current = wireDrag;
+    wireDrag = null;
+    try { current.control?.releasePointerCapture?.(current.id); } catch {}
+    clearWireHighlights();
+    paintWires(performance.now());
+    if (!renderedPaths.length) stopAnimLoop();
+  }
+
+  function runWireDragFrame(now) {
+    wireDragFrame = 0;
+    if (!wireDrag || !wireDrag.moved) return;
+    const dt = wireDrag.lastFrame ? Math.min(48, now - wireDrag.lastFrame) : 16.67;
+    wireDrag.lastFrame = now;
+    const view = viewport.getBoundingClientRect();
+    const edgeZone = 44;
+    const edgeVelocity = (point, low, high) => {
+      if (point > high - edgeZone) return Math.min(1, (point - (high - edgeZone)) / edgeZone) * 14;
+      if (point < low + edgeZone) return -Math.min(1, ((low + edgeZone) - point) / edgeZone) * 14;
+      return 0;
+    };
+    const scrollX = edgeVelocity(wireDrag.clientX, view.left, view.right) * (dt / 16.67);
+    const scrollY = edgeVelocity(wireDrag.clientY, view.top, view.bottom) * (dt / 16.67);
+    let scrolled = false;
+    if (scrollX) {
+      const prev = viewport.scrollLeft;
+      viewport.scrollLeft += scrollX;
+      if (viewport.scrollLeft !== prev) scrolled = true;
+    }
+    if (scrollY) {
+      const prev = viewport.scrollTop;
+      viewport.scrollTop += scrollY;
+      if (viewport.scrollTop !== prev) scrolled = true;
+    }
+    updateWireDragTarget();
+    paintWires(now);
+    if (scrolled) wireDragFrame = requestAnimationFrame(runWireDragFrame);
+  }
+
+  function updateWireDragTarget() {
+    if (!wireDrag) return;
+    for (const controls of pinControls.values()) {
+      for (const control of controls) {
+        control?.classList.remove('wire-target', 'wire-invalid');
+      }
+    }
+    const target = findPinTarget(wireDrag.clientX, wireDrag.clientY, wireDrag.from, wireDrag.pointerType);
+    wireDrag.target = target;
+    wireDrag.valid = Boolean(target?.plan);
+    wireDrag.plan = target?.plan || null;
+    if (target?.control) {
+      target.control.classList.add(wireDrag.valid ? 'wire-target' : 'wire-invalid');
+    }
+  }
+
+  function endWireDrag(event) {
+    if (!wireDrag || event.pointerId !== wireDrag.id) return;
+    if (wireDragFrame) {
+      cancelAnimationFrame(wireDragFrame);
+      wireDragFrame = 0;
+    }
+    const current = wireDrag;
+    wireDrag = null;
+    try { current.control?.releasePointerCapture?.(current.id); } catch {}
+    clearWireHighlights();
+    if (event.type === 'pointerup') {
+      ignorePinClickUntil = performance.now() + 450;
+      if (current.moved) {
+        if (current.valid && current.plan) {
+          commitManualConnection(current.plan);
+          return;
+        }
+        message = 'Drop onto a highlighted compatible pin to connect.';
+        updateStatus();
+      } else {
+        choose(current.from.id, current.from.pin);
+        return;
+      }
+    }
+    paintWires(performance.now());
+    if (!renderedPaths.length) stopAnimLoop();
+  }
+
   blocks.addEventListener('pointerdown', event => {
     if (event.target.closest('.block-menu')) return;
     if (activeMenu && activeMenu.card !== event.target.closest('.block')) closeBlockMenu();
+    const pinEl = event.target.closest('.pin:not(:disabled)');
+    if (pinEl && pinEl.dataset.node && pinEl.dataset.pin !== undefined &&
+        !pinEl.classList.contains('reserved') && (event.pointerType === 'touch' || event.button === 0) &&
+        !pinch && !drag && !waiting && !proposal) {
+      event.preventDefault();
+      event.stopPropagation();
+      cancelPanInertia();
+      cancelZoomAnimation();
+      cancelLongPress();
+      closeBlockMenu();
+      cancelWireDrag();
+      const from = { id: pinEl.dataset.node, pin: Number(pinEl.dataset.pin) };
+      wireDrag = {
+        id: event.pointerId,
+        pointerType: event.pointerType,
+        from,
+        control: pinEl,
+        startX: event.clientX,
+        startY: event.clientY,
+        clientX: event.clientX,
+        clientY: event.clientY,
+        moved: false,
+        lastFrame: 0,
+        target: null,
+        valid: false,
+        plan: null
+      };
+      try { pinEl.setPointerCapture?.(event.pointerId); } catch {}
+      highlightCompatiblePins(from);
+      return;
+    }
     const anyCard = event.target.closest('.block:not(.staged)');
     if (anyCard && (event.pointerType === 'touch' || event.button === 0) && !pinch) {
       cancelLongPress();
@@ -1280,6 +1695,20 @@
   });
 
   window.addEventListener('pointermove', event => {
+    if (wireDrag && event.pointerId === wireDrag.id) {
+      wireDrag.clientX = event.clientX;
+      wireDrag.clientY = event.clientY;
+      if (!wireDrag.moved && Math.hypot(event.clientX - wireDrag.startX, event.clientY - wireDrag.startY) >= 5) {
+        wireDrag.moved = true;
+        if (!canvasLogicalWidth || !canvasLogicalHeight) drawWires(true);
+        ensureAnimLoop();
+      }
+      if (wireDrag.moved) {
+        event.preventDefault();
+        if (!wireDragFrame) wireDragFrame = requestAnimationFrame(runWireDragFrame);
+      }
+      return;
+    }
     if (longPress && event.pointerId === longPress.id) {
       if (Math.hypot(event.clientX - longPress.startX, event.clientY - longPress.startY) >= 6) {
         cancelLongPress();
@@ -1330,10 +1759,18 @@
     drag = null;
   }
 
+  window.addEventListener('pointerup', endWireDrag);
+  window.addEventListener('pointercancel', endWireDrag);
+  window.addEventListener('blur', cancelWireDrag);
   window.addEventListener('pointerup', endDrag);
   window.addEventListener('pointercancel', endDrag);
   blocks.addEventListener('click', event => {
     if (event.target.closest('.block-menu')) return;
+    if (event.target.closest('.pin') && performance.now() < ignorePinClickUntil) {
+      event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
     const clickedNode = event.target.closest('.block')?.dataset.node;
     if (!clickAfterDrag || clickAfterDrag.node !== clickedNode || performance.now() > clickAfterDrag.expires) return;
     clickAfterDrag = null;
@@ -1473,6 +1910,7 @@
       activeTouches.set(event.pointerId, { x: event.clientX, y: event.clientY });
       if (activeTouches.size === 2 && (!drag || !drag.moving)) {
         drag = null;
+        cancelWireDrag();
         wireTap = null;
         const [a, b] = [...activeTouches.values()];
         pinch = {
@@ -1787,22 +2225,102 @@
   }
 
   function ensureAnimLoop() {
-    if (animFrame || document.hidden || !renderedPaths.length) return;
+    if (animFrame || document.hidden || (!renderedPaths.length && !wireDrag?.moved)) return;
     animFrame = requestAnimationFrame(runAnimFrame);
   }
 
   function runAnimFrame() {
     animFrame = 0;
-    if (document.hidden || !renderedPaths.length) return;
+    if (document.hidden || (!renderedPaths.length && !wireDrag?.moved)) return;
     paintWires(performance.now());
     animFrame = requestAnimationFrame(runAnimFrame);
+  }
+
+  function drawWireDragPreview(now) {
+    if (!wireDrag || !wireDrag.moved || !pen) return;
+    const fromPad = pads.get(wireDrag.from.id)?.[wireDrag.from.pin];
+    if (!fromPad?.pad) return;
+    const rect = surface.getBoundingClientRect();
+    const invZoom = 1 / zoom;
+    const fromBox = fromPad.pad.getBoundingClientRect();
+    const ax = (fromBox.left - rect.left + fromBox.width / 2) * invZoom;
+    const ay = (fromBox.top - rect.top + fromBox.height / 2) * invZoom;
+    let bx = (wireDrag.clientX - rect.left) * invZoom;
+    let by = (wireDrag.clientY - rect.top) * invZoom;
+    if (wireDrag.valid && wireDrag.target) {
+      const toPad = pads.get(wireDrag.target.id)?.[wireDrag.target.pin];
+      if (toPad?.pad) {
+        const toBox = toPad.pad.getBoundingClientRect();
+        bx = (toBox.left - rect.left + toBox.width / 2) * invZoom;
+        by = (toBox.top - rect.top + toBox.height / 2) * invZoom;
+      }
+    }
+    const sourceNode = project?.nodes.find(n => n.id === wireDrag.from.id);
+    const sourcePin = sourceNode ? model.pins(project, sourceNode)[wireDrag.from.pin] : null;
+    const roleColor = wireColors[sourcePin ? colorOf(sourcePin) : 'signal'] || wireColors.signal;
+    const invalid = Boolean(wireDrag.target && !wireDrag.valid);
+    const strokeColor = invalid ? '#ff6b6b' : roleColor;
+    const dx = Math.max(36, Math.min(180, Math.abs(bx - ax) * 0.45));
+    const c1x = ax + (fromPad.side ? dx : -dx);
+    const c2x = wireDrag.valid && wireDrag.target
+      ? bx + ((pads.get(wireDrag.target.id)?.[wireDrag.target.pin]?.side ? 1 : -1) * dx)
+      : bx - (fromPad.side ? dx * 0.4 : -dx * 0.4);
+
+    pen.save();
+    pen.lineCap = 'round';
+    pen.lineJoin = 'round';
+    pen.beginPath();
+    pen.moveTo(ax, ay);
+    pen.bezierCurveTo(c1x, ay, c2x, by, bx, by);
+    pen.strokeStyle = '#0e1711';
+    pen.lineWidth = wireDrag.valid ? 6.5 : 5;
+    pen.globalAlpha = 0.72;
+    pen.stroke();
+
+    pen.beginPath();
+    pen.moveTo(ax, ay);
+    pen.bezierCurveTo(c1x, ay, c2x, by, bx, by);
+    pen.strokeStyle = strokeColor;
+    pen.lineWidth = wireDrag.valid ? 3.4 : 2.6;
+    pen.globalAlpha = 1;
+    if (!wireDrag.valid) {
+      pen.setLineDash([8, 6]);
+      pen.lineDashOffset = -((now / 26) % 28);
+    } else {
+      pen.shadowColor = strokeColor;
+      pen.shadowBlur = 10;
+    }
+    pen.stroke();
+
+    pen.setLineDash([]);
+    pen.shadowBlur = 0;
+    pen.fillStyle = strokeColor;
+    pen.beginPath();
+    pen.arc(ax, ay, 4, 0, Math.PI * 2);
+    pen.fill();
+    pen.beginPath();
+    pen.arc(bx, by, wireDrag.valid ? 5.5 : 3.5, 0, Math.PI * 2);
+    pen.fill();
+    if (wireDrag.valid) {
+      const pulse = 8 + Math.sin(now / 140) * 2;
+      pen.strokeStyle = strokeColor;
+      pen.lineWidth = 2;
+      pen.globalAlpha = 0.75;
+      pen.beginPath();
+      pen.arc(bx, by, pulse, 0, Math.PI * 2);
+      pen.stroke();
+    }
+    pen.restore();
   }
 
   function paintWires(now) {
     if (!pen || !canvasLogicalWidth || !canvasLogicalHeight) return;
     pen.setTransform(canvasScale, 0, 0, canvasScale, 0, 0);
     pen.clearRect(0, 0, canvasLogicalWidth, canvasLogicalHeight);
-    if (!renderedPaths.length) return;
+    if (!renderedPaths.length) {
+      if (wireDrag?.moved) drawWireDragPreview(now);
+      return;
+    }
     pen.lineJoin = 'round';
     pen.lineCap = 'round';
 
@@ -1905,6 +2423,7 @@
         }
       }
     }
+    if (wireDrag?.moved) drawWireDragPreview(now);
   }
 
   function recordWire(list, wire, rawPoints, index) {
@@ -1965,9 +2484,14 @@
 
     if (!routes.length) {
       renderedPaths = [];
-      stopAnimLoop();
-      pen.setTransform(scale, 0, 0, scale, 0, 0);
-      pen.clearRect(0, 0, width, height);
+      if (wireDrag?.moved) {
+        paintWires(performance.now());
+        ensureAnimLoop();
+      } else {
+        stopAnimLoop();
+        pen.setTransform(scale, 0, 0, scale, 0, 0);
+        pen.clearRect(0, 0, width, height);
+      }
       return;
     }
     const rect = surface.getBoundingClientRect();
@@ -2135,9 +2659,9 @@
   async function requestPinout(id, preferredPart) {
     if (waiting || proposal) return;
     if (!bridgeReady) {
-      message = 'Start Microcontrollers Canvas locally to connect Codex.';
+      const targetNode = project.nodes.find(node => node.id === id);
+      message = (targetNode ? 'Added ' + caption(targetNode, true) + ' · ' : '') + 'Drag between pins to wire (or tap AI for Codex).';
       updateStatus();
-      $('settings').showModal();
       return;
     }
     const base = project;
@@ -2322,6 +2846,220 @@
     message = 'Saved locally · ' + record.name;
     updateStatus();
     scheduleAutosave();
+  }
+
+  function escapeXml(value) {
+    return String(value ?? '').replace(/[&<>"']/g, ch => ({
+      '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+    }[ch]));
+  }
+
+  function svgRoundedPath(pts) {
+    if (!pts || pts.length < 2) return '';
+    const f = n => Number(n.toFixed(2));
+    let d = `M ${f(pts[0][0])} ${f(pts[0][1])}`;
+    for (let i = 1; i < pts.length - 1; i++) {
+      const prev = pts[i - 1];
+      const curr = pts[i];
+      const next = pts[i + 1];
+      const dx1 = prev[0] - curr[0];
+      const dy1 = prev[1] - curr[1];
+      const dx2 = next[0] - curr[0];
+      const dy2 = next[1] - curr[1];
+      const len1 = Math.hypot(dx1, dy1);
+      const len2 = Math.hypot(dx2, dy2);
+      const r = Math.min(6, len1 * 0.42, len2 * 0.42);
+      if (r < 1) {
+        d += ` L ${f(curr[0])} ${f(curr[1])}`;
+      } else {
+        d += ` L ${f(curr[0] + (dx1 / len1) * r)} ${f(curr[1] + (dy1 / len1) * r)}`;
+        d += ` Q ${f(curr[0])} ${f(curr[1])} ${f(curr[0] + (dx2 / len2) * r)} ${f(curr[1] + (dy2 / len2) * r)}`;
+      }
+    }
+    const last = pts[pts.length - 1];
+    d += ` L ${f(last[0])} ${f(last[1])}`;
+    return d;
+  }
+
+  function inlinePhotoDataUrl(img) {
+    if (!img || !img.complete || !img.naturalWidth || !img.naturalHeight) return null;
+    try {
+      const w = Math.min(img.naturalWidth, 320);
+      const h = Math.max(1, Math.round((img.naturalHeight / img.naturalWidth) * w));
+      const c = document.createElement('canvas');
+      c.width = w;
+      c.height = h;
+      const ctx = c.getContext('2d');
+      if (!ctx) return null;
+      ctx.drawImage(img, 0, 0, w, h);
+      return c.toDataURL('image/png');
+    } catch {
+      return null;
+    }
+  }
+
+  function buildDiagramSvg() {
+    if (!project?.nodes?.length || !cards.size) return '';
+    drawWires(true);
+    const rect = surface.getBoundingClientRect();
+    const invZoom = 1 / zoom;
+    const toScene = box => ({
+      x: (box.left - rect.left) * invZoom,
+      y: (box.top - rect.top) * invZoom,
+      w: box.width * invZoom,
+      h: box.height * invZoom
+    });
+    const f = n => Number(n.toFixed(2));
+
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    const includePoint = (x, y) => {
+      if (x < minX) minX = x;
+      if (y < minY) minY = y;
+      if (x > maxX) maxX = x;
+      if (y > maxY) maxY = y;
+    };
+
+    const nodeEntries = [];
+    for (const node of project.nodes) {
+      const record = cardRecords.get(node.id);
+      if (!record?.card) continue;
+      const box = toScene(record.card.getBoundingClientRect());
+      includePoint(box.x, box.y);
+      includePoint(box.x + box.w, box.y + box.h);
+      nodeEntries.push({ node, record, box });
+    }
+    for (const entry of renderedPaths) {
+      for (const pt of entry.metrics.points) includePoint(pt[0], pt[1]);
+    }
+    if (!Number.isFinite(minX)) return '';
+
+    const pad = 36;
+    const headerH = 38;
+    const vx = Math.floor(minX - pad);
+    const vy = Math.floor(minY - pad - headerH);
+    const vw = Math.ceil((maxX - minX) + pad * 2);
+    const vh = Math.ceil((maxY - minY) + pad * 2 + headerH);
+    const wiredPins = new Set([...revealed].flatMap(wire => [wire.from + ':' + wire.pin, wire.to + ':' + (wire.toPin ?? 0)]));
+    const roleFill = { signal: wireColors.signal, power: wireColors.power, ground: wireColors.ground };
+    const title = defaultDiagramName();
+
+    const cardParts = [];
+    for (const { node, record, box } of nodeEntries) {
+      const { card, header, picture, nodeControls, nodePads } = record;
+      const hBox = toScene(header.getBoundingClientRect());
+      const pBox = toScene(picture.getBoundingClientRect());
+      const parts = [];
+      parts.push(`<g class="block" data-node="${escapeXml(node.id)}">`);
+      parts.push(`<rect x="${f(box.x)}" y="${f(box.y)}" width="${f(box.w)}" height="${f(box.h)}" rx="6" fill="#233429" stroke="#4c6d49" stroke-width="1.5"/>`);
+      parts.push(`<path d="M ${f(box.x + 6)} ${f(box.y)} H ${f(box.x + box.w - 6)} Q ${f(box.x + box.w)} ${f(box.y)} ${f(box.x + box.w)} ${f(box.y + 6)} V ${f(hBox.y + hBox.h)} H ${f(box.x)} V ${f(box.y + 6)} Q ${f(box.x)} ${f(box.y)} ${f(box.x + 6)} ${f(box.y)} Z" fill="#ffffff" fill-opacity="0.06"/>`);
+      parts.push(`<text x="${f(box.x + box.w / 2)}" y="${f(hBox.y + hBox.h / 2 + 4)}" text-anchor="middle" fill="#edf4e8" font-family="system-ui, -apple-system, sans-serif" font-size="12" font-weight="700">${escapeXml(titleFor(node))}</text>`);
+
+      parts.push(`<rect x="${f(pBox.x)}" y="${f(pBox.y)}" width="${f(pBox.w)}" height="${f(pBox.h)}" rx="4" fill="#17251d" stroke="#2f4434" stroke-width="1"/>`);
+      const photoImg = card.querySelector('.block-main .part-photo');
+      const dataUrl = photoImg && card.querySelector('.block-main .photo-ready') ? inlinePhotoDataUrl(photoImg) : null;
+      if (dataUrl) {
+        parts.push(`<rect x="${f(pBox.x + 2)}" y="${f(pBox.y + 2)}" width="${f(Math.max(1, pBox.w - 4))}" height="${f(Math.max(1, pBox.h - 4))}" rx="3" fill="#f3f6ef"/>`);
+        parts.push(`<image href="${dataUrl}" x="${f(pBox.x + 4)}" y="${f(pBox.y + 4)}" width="${f(Math.max(1, pBox.w - 8))}" height="${f(Math.max(1, pBox.h - 8))}" preserveAspectRatio="xMidYMid meet"/>`);
+      } else {
+        const cx = pBox.x + pBox.w / 2;
+        const cy = pBox.y + pBox.h / 2;
+        parts.push(`<rect x="${f(cx - 16)}" y="${f(cy - 14)}" width="32" height="28" rx="3" fill="#2c4433" stroke="#84ce76" stroke-width="2"/>`);
+      }
+
+      const pins = model.pins(project, node);
+      for (let i = 0; i < nodeControls.length; i++) {
+        const control = nodeControls[i];
+        const padInfo = nodePads[i];
+        const pin = pins[i];
+        if (!control || !padInfo?.pad || !pin) continue;
+        const padBox = toScene(padInfo.pad.getBoundingClientRect());
+        const ctrlBox = toScene(control.getBoundingClientRect());
+        const isWired = wiredPins.has(node.id + ':' + i);
+        const role = colorOf(pin);
+        const padColor = isWired ? (roleFill[role] || '#b8f477') : '#84937a';
+        const textColor = pin.kind === 'reserved' ? '#7f8a7d' : (isWired ? '#edf4e8' : '#b0c3ad');
+        parts.push(`<rect x="${f(padBox.x)}" y="${f(padBox.y)}" width="${f(padBox.w)}" height="${f(padBox.h)}" rx="1" fill="${padColor}"/>`);
+        const isRight = padInfo.side === 1;
+        const tx = isRight ? padBox.x - 4 : padBox.x + padBox.w + 4;
+        const ty = ctrlBox.y + ctrlBox.h / 2 + 3.5;
+        parts.push(`<text x="${f(tx)}" y="${f(ty)}" text-anchor="${isRight ? 'end' : 'start'}" fill="${textColor}" font-family="ui-monospace, Consolas, monospace" font-size="10.5">${escapeXml(pin.name)}</text>`);
+      }
+      parts.push('</g>');
+      cardParts.push(parts.join(''));
+    }
+
+    const orderedWires = wireCustomColors.size
+      ? [
+        ...renderedPaths.filter(entry => !wireCustomColors.has(entry.wire)),
+        ...renderedPaths.filter(entry => wireCustomColors.has(entry.wire))
+      ]
+      : renderedPaths;
+    const wireParts = [];
+    for (const entry of orderedWires) {
+      const d = svgRoundedPath(entry.metrics.points);
+      if (!d) continue;
+      const customColor = wireCustomColors.get(entry.wire);
+      const color = customColor || entry.color;
+      const highlighted = Boolean(customColor);
+      const label = wireRouteLabel(entry.wire);
+      const start = entry.metrics.points[0];
+      const end = entry.metrics.points[entry.metrics.points.length - 1];
+      wireParts.push(
+        `<g class="wire"><title>${escapeXml(label)}</title>` +
+        `<path d="${d}" fill="none" stroke="#151e17" stroke-width="${highlighted ? 7.2 : 5.5}" stroke-linecap="round" stroke-linejoin="round"/>` +
+        `<path d="${d}" fill="none" stroke="${escapeXml(color)}" stroke-width="${highlighted ? 3.8 : 2.75}" stroke-linecap="round" stroke-linejoin="round"/>` +
+        (highlighted && start && end
+          ? `<circle cx="${f(start[0])}" cy="${f(start[1])}" r="4.5" fill="${escapeXml(color)}" stroke="#0e1610" stroke-width="1.5"/>` +
+            `<circle cx="${f(end[0])}" cy="${f(end[1])}" r="4.5" fill="${escapeXml(color)}" stroke="#0e1610" stroke-width="1.5"/>`
+          : '') +
+        `</g>`
+      );
+    }
+
+    const legendY = vy + 24;
+    const legendX = vx + vw - 22;
+    return [
+      `<?xml version="1.0" encoding="UTF-8"?>`,
+      `<svg xmlns="http://www.w3.org/2000/svg" width="${vw}" height="${vh}" viewBox="${vx} ${vy} ${vw} ${vh}">`,
+      `<title>${escapeXml(title)}</title>`,
+      `<defs>`,
+      `<pattern id="pinout-grid" width="24" height="24" patternUnits="userSpaceOnUse">`,
+      `<circle cx="1" cy="1" r="1" fill="#a7d89f" fill-opacity="0.16"/>`,
+      `</pattern>`,
+      `</defs>`,
+      `<rect x="${vx}" y="${vy}" width="${vw}" height="${vh}" fill="#192b20"/>`,
+      `<rect x="${vx}" y="${vy}" width="${vw}" height="${vh}" fill="url(#pinout-grid)"/>`,
+      `<text x="${vx + 22}" y="${legendY}" fill="#edf4e8" font-family="system-ui, -apple-system, sans-serif" font-size="15" font-weight="700">${escapeXml(title)}</text>`,
+      `<g font-family="ui-monospace, Consolas, monospace" font-size="11" fill="#b0c3ad">`,
+      `<circle cx="${legendX - 188}" cy="${legendY - 4}" r="4" fill="${wireColors.signal}"/><text x="${legendX - 180}" y="${legendY}">Signal</text>`,
+      `<circle cx="${legendX - 118}" cy="${legendY - 4}" r="4" fill="${wireColors.power}"/><text x="${legendX - 110}" y="${legendY}">Power</text>`,
+      `<circle cx="${legendX - 54}" cy="${legendY - 4}" r="4" fill="${wireColors.ground}"/><text x="${legendX - 46}" y="${legendY}">Ground</text>`,
+      `</g>`,
+      `<g id="blocks">${cardParts.join('')}</g>`,
+      `<g id="wires">${wireParts.join('')}</g>`,
+      `</svg>`
+    ].join('\n');
+  }
+
+  function exportDiagramSvg() {
+    const svg = buildDiagramSvg();
+    if (!svg) {
+      message = 'Nothing on the canvas to export yet.';
+      updateStatus();
+      return;
+    }
+    const slug = defaultDiagramName().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'pinout-diagram';
+    const filename = slug + '.svg';
+    const url = URL.createObjectURL(new Blob([svg], { type: 'image/svg+xml;charset=utf-8' }));
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = filename;
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    message = 'Exported SVG · ' + filename;
+    updateStatus();
   }
 
   function applyDiagramSnapshot(snapshot) {
@@ -2540,11 +3278,13 @@
     nodeRemarks.clear();
     wireCustomColors.clear();
     wireColorCursor = 0;
+    cancelWireDrag();
     wireTap = null;
     viewport.classList.remove('wire-hover');
     cards.clear();
     pads.clear();
     pinControls.clear();
+    surface.style.removeProperty('--scene-min-height');
     surface.classList.toggle('centered-board', targetMission === workbench);
     selection = undefined;
     sequence = 0;
@@ -2581,46 +3321,138 @@
         queueWireSnakes(project.wires, 'power');
       }
     }
-    $('mission').value = savedRecord ? 'saved:' + savedRecord.id : targetMission;
+    activeMissionKey = savedRecord ? 'saved:' + savedRecord.id : targetMission;
+    syncMissionTrigger();
     updateView();
     syncSceneScale();
     centerView(false);
     $('reset').disabled = false;
     $('saveDiagram').disabled = false;
+    $('exportSvg').disabled = false;
     if (savedRecord) scheduleAutosave();
   }
 
-  function rebuildMissionSelect() {
-    const current = $('mission').value;
-    const options = [element('option', 'Codex workbench')];
-    options[0].value = workbench;
-    if (savedDiagrams.size) {
-      const savedGroup = element('optgroup');
-      savedGroup.label = 'Saved diagrams';
-      for (const item of savedDiagrams.values()) {
-        const option = element('option', item.name);
-        option.value = 'saved:' + item.id;
-        savedGroup.append(option);
+  function missionEntries() {
+    const groups = [
+      {
+        label: 'Workbench',
+        items: [{
+          value: workbench,
+          name: 'Codex workbench',
+          meta: 'Build & wire freely'
+        }]
       }
-      options.push(savedGroup);
+    ];
+    if (savedDiagrams.size) {
+      groups.push({
+        label: 'Saved diagrams',
+        items: [...savedDiagrams.values()].map(item => ({
+          value: 'saved:' + item.id,
+          name: item.name,
+          meta: `${item.project?.nodes?.length || 0} parts · ${item.project?.wires?.length || 0} wires`
+        }))
+      });
     }
     if (missions.size) {
-      const demoGroup = element('optgroup');
-      demoGroup.label = 'Examples';
-      for (const item of missions.values()) {
-        const option = element('option', item.name);
-        option.value = item.id;
-        demoGroup.append(option);
+      groups.push({
+        label: 'Examples',
+        items: [...missions.values()].map(item => ({
+          value: item.id,
+          name: item.name,
+          meta: `${item.project?.nodes?.length || 0} parts · ${item.project?.wires?.length || 0} wires`
+        }))
+      });
+    }
+    return groups;
+  }
+
+  function syncMissionTrigger() {
+    const allItems = missionEntries().flatMap(group => group.items);
+    const active = allItems.find(item => item.value === activeMissionKey)
+      || allItems.find(item => item.value === mission)
+      || allItems[0];
+    if (active) {
+      activeMissionKey = active.value;
+      $('missionLabel').textContent = active.name;
+    }
+    const list = $('missionList');
+    if (list) {
+      list.querySelectorAll('.project-option').forEach(opt => {
+        const isSelected = opt.dataset.value === activeMissionKey;
+        opt.classList.toggle('active', isSelected);
+        opt.setAttribute('aria-selected', String(isSelected));
+        const check = opt.querySelector('.project-option-check');
+        if (check) check.textContent = isSelected ? '✓' : '';
+      });
+    }
+  }
+
+  function closeMissionMenu() {
+    const menu = $('missionMenu');
+    if (!menu || menu.hidden) return;
+    menu.hidden = true;
+    $('mission').setAttribute('aria-expanded', 'false');
+  }
+
+  function openMissionMenu() {
+    if ($('mission').disabled) return;
+    $('buildUses').open = false;
+    $('pinDetails').open = false;
+    closeBlockMenu();
+    const search = $('missionSearch');
+    if (search) search.value = '';
+    rebuildMissionSelect();
+    $('missionMenu').hidden = false;
+    $('mission').setAttribute('aria-expanded', 'true');
+    const activeEl = $('missionList')?.querySelector('.project-option.active');
+    activeEl?.scrollIntoView({ block: 'nearest' });
+  }
+
+  function toggleMissionMenu() {
+    if ($('missionMenu').hidden) openMissionMenu();
+    else closeMissionMenu();
+  }
+
+  function rebuildMissionSelect() {
+    const groups = missionEntries();
+    const totalCount = groups.reduce((sum, g) => sum + g.items.length, 0);
+    const searchWrap = $('missionSearchWrap');
+    if (searchWrap) searchWrap.hidden = totalCount <= 4;
+    const query = ($('missionSearch')?.value || '').trim().toLowerCase();
+    const list = $('missionList');
+    const nodes = [];
+    for (const group of groups) {
+      const matched = query
+        ? group.items.filter(item => item.name.toLowerCase().includes(query) || item.meta.toLowerCase().includes(query))
+        : group.items;
+      if (!matched.length) continue;
+      nodes.push(element('div', group.label, 'project-group-label'));
+      for (const item of matched) {
+        const isSelected = item.value === activeMissionKey;
+        const opt = element('button', '', 'project-option' + (isSelected ? ' active' : ''));
+        opt.type = 'button';
+        opt.setAttribute('role', 'option');
+        opt.setAttribute('aria-selected', String(isSelected));
+        opt.dataset.value = item.value;
+        const main = element('span', '', 'project-option-main');
+        main.append(element('span', item.name, 'project-option-name'));
+        if (item.meta) main.append(element('span', item.meta, 'project-option-meta'));
+        const check = element('span', isSelected ? '✓' : '', 'project-option-check');
+        check.setAttribute('aria-hidden', 'true');
+        opt.append(main, check);
+        opt.addEventListener('click', () => {
+          closeMissionMenu();
+          if (item.value !== activeMissionKey) chooseMission(item.value);
+        });
+        nodes.push(opt);
       }
-      options.push(demoGroup);
     }
-    $('mission').replaceChildren(...options);
+    if (!nodes.length) {
+      nodes.push(element('div', 'No matching projects.', 'project-empty'));
+    }
+    list.replaceChildren(...nodes);
     $('mission').disabled = false;
-    if (current && [...$('mission').options].some(opt => opt.value === current)) {
-      $('mission').value = current;
-    } else if (mission) {
-      $('mission').value = mission;
-    }
+    syncMissionTrigger();
   }
 
   function loadDemos(templates = []) {
@@ -2745,7 +3577,7 @@
   }
 
   async function boot() {
-    const saved = await getJSON('pinout-data.json');
+    const saved = await getJSON(pinoutDataUrl);
     demos = saved.templates;
     starterDefinitions = new Map(saved.definitions.map(def => [def.id, def]));
     if (local) {
@@ -2782,13 +3614,26 @@
     chooseMission(startId, { snapshot: startId === workbench ? initialAutosave : null });
   }
 
-  $('mission').addEventListener('change', event => chooseMission(event.target.value));
+  $('mission').addEventListener('click', event => {
+    event.stopPropagation();
+    toggleMissionMenu();
+  });
+  $('missionSearch')?.addEventListener('input', () => rebuildMissionSelect());
+  document.addEventListener('pointerdown', event => {
+    if (!event.target.closest('#missionPicker')) closeMissionMenu();
+  });
   $('buildUses').addEventListener('toggle', () => {
-    if ($('buildUses').open) $('pinDetails').open = false;
+    if ($('buildUses').open) {
+      $('pinDetails').open = false;
+      closeMissionMenu();
+    }
     renderUseImage();
   });
   $('pinDetails').addEventListener('toggle', () => {
-    if ($('pinDetails').open) $('buildUses').open = false;
+    if ($('pinDetails').open) {
+      $('buildUses').open = false;
+      closeMissionMenu();
+    }
   });
   $('useImage').addEventListener('error', event => {
     const url = event.currentTarget.getAttribute('src');
@@ -2798,6 +3643,7 @@
   });
   $('generateUseImage').addEventListener('click', () => void requestUseImage());
   $('saveDiagram').addEventListener('click', () => void saveNamedDiagram());
+  $('exportSvg').addEventListener('click', exportDiagramSvg);
   $('reset').addEventListener('click', () => chooseMission(mission, { reset: true }));
   $('zoomIn').addEventListener('click', () => animateZoomTo(zoom * 1.2));
   $('zoomOut').addEventListener('click', () => animateZoomTo(zoom / 1.2));
@@ -2829,7 +3675,11 @@
   resizeCanvas.observe(surface);
   resizeCanvas.observe(viewport);
   document.addEventListener('keydown', event => {
-    if (event.key === 'Escape') closeBlockMenu();
+    if (event.key === 'Escape') {
+      cancelWireDrag();
+      closeMissionMenu();
+      closeBlockMenu();
+    }
   });
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) stopAnimLoop();

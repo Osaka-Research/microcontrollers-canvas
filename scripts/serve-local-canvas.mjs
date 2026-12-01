@@ -200,7 +200,11 @@ async function localImage(id, res) {
   } else {
     const productId = /^(\d{1,8})\.(?:jpg|png|webp)$/i.exec(id)?.[1];
     if (!productId) return send(res, 404, { error: 'Image not found.' });
-    imagePath = getReadDb().prepare('SELECT image_path FROM adafruit_products WHERE product_id = ?').get(productId)?.image_path;
+    try {
+      imagePath = getReadDb().prepare('SELECT image_path FROM adafruit_products WHERE product_id = ?').get(productId)?.image_path;
+    } catch {
+      return send(res, 404, { error: 'Image not found.' });
+    }
   }
   if (!imagePath) return send(res, 404, { error: 'Image not found.' });
   const absolute = path.resolve(root, imagePath);
@@ -684,7 +688,8 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(port, host, () => {
-  console.log(`Microcontrollers Canvas local server: http://${host}:${port}`);
+  console.log(`Microcontrollers Canvas local server: http://${host}:${port} (Blockcraft pinout game)`);
+  console.log(`Circuit canvas workbench: http://${host}:${port}/canvas.html`);
   console.log(`Local catalog API: http://${host}:${port}/api/components`);
   console.log(`Local projects API: http://${host}:${port}/api/projects`);
   console.log(`Codex drawing bridge: http://${host}:${port}/api/codex/chat`);

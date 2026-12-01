@@ -209,7 +209,7 @@ test('/api/build enforces rate limits, falls back on discovery failure, and supp
 });
 
 test('frontend migrates legacy robot-canvas-v1 key to mcc-project-v1 and marks visual-only generic parts', () => {
-  const dom = new JSDOM(fs.readFileSync('dist/index.html', 'utf8'), { url: 'http://127.0.0.1:4173', runScripts: 'outside-only' });
+  const dom = new JSDOM(fs.readFileSync('dist/canvas.html', 'utf8'), { url: 'http://127.0.0.1:4173', runScripts: 'outside-only' });
   const w = dom.window;
   w.requestAnimationFrame = () => 0;
   w.structuredClone = structuredClone;

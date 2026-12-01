@@ -2,89 +2,10 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#18201a">
-  <meta name="description" content="Discover microcontroller pinouts one block at a time.">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' https:; connect-src 'self'; object-src 'none'; base-uri 'self'">
+  <meta http-equiv="refresh" content="0; url=../index.html">
   <title>Blockcraft Pinout Lab</title>
-  <link rel="stylesheet" href="pinout.css?v=15">
-  <script defer src="../component-registry.js"></script>
-  <script defer src="../model.js?v=15"></script>
-  <script defer src="pinout-plan.js?v=15"></script>
-  <script defer src="pinout-routing.js?v=15"></script>
-  <script defer src="pinout.js?v=15"></script>
 </head>
 <body>
-  <header class="topbar">
-    <a class="back" href="../index.html" aria-label="Back to MCC Canvas" title="Back to MCC Canvas">← <span>Canvas</span></a>
-    <h1 class="sr-only">Blockcraft Pinout</h1>
-    <select id="mission" aria-label="Circuit" disabled><option>Loading…</option></select>
-    <div class="controls">
-      <details id="buildUses" class="popover">
-        <summary>Uses</summary>
-        <div id="useExamples" class="popover-panel">
-          <figure id="usePreview" hidden>
-            <img id="useImage" alt="">
-            <figcaption>AI-generated circuit concept</figcaption>
-          </figure>
-          <p id="useImageStatus" role="status"></p>
-          <button id="generateUseImage" type="button" hidden>Imagine this circuit</button>
-        </div>
-      </details>
-      <details id="pinDetails" class="popover">
-        <summary>Pins</summary>
-        <div id="detail" class="popover-panel"><p>Click a block or pin to inspect it.</p></div>
-      </details>
-      <button id="saveDiagram" type="button" disabled aria-label="Save diagram locally" title="Save diagram locally">Save</button>
-      <button id="reset" type="button" disabled aria-label="Reset circuit" title="Reset circuit">↺</button>
-      <button id="aiSettings" type="button" title="AI settings">AI</button>
-    </div>
-  </header>
-  <main id="lab">
-    <div class="stage">
-      <div id="progress" role="status">Loading Canvas data…</div>
-      <section id="viewport" tabindex="0" aria-label="2D pinout canvas. Drag the background to pan, pinch or Ctrl+scroll to zoom.">
-        <div class="scene-sizer" id="sceneSizer">
-          <div class="scene" id="scene">
-            <canvas id="wires" aria-label="Circuit wire diagram"></canvas>
-            <div class="blocks" id="blocks"></div>
-          </div>
-        </div>
-      </section>
-      <div class="zoom-controls" aria-label="Canvas zoom">
-        <button id="zoomOut" type="button" aria-label="Zoom out" title="Zoom out">−</button>
-        <button id="zoomReset" type="button" aria-label="Reset zoom and center" title="Reset zoom and center">100%</button>
-        <button id="zoomIn" type="button" aria-label="Zoom in" title="Zoom in">+</button>
-      </div>
-    </div>
-    <footer class="dock">
-      <div class="dock-head">
-        <span id="hotbarHint">Click a component to draw its wires.</span>
-        <div class="dock-tools">
-          <input id="partSearch" type="search" placeholder="Find a part…" aria-label="Filter hotbar components" maxlength="120" hidden>
-        </div>
-      </div>
-      <section id="supplierSearch" aria-label="Find a missing part" hidden>
-        <p class="supplier-recommendation" role="status"><strong id="missingPart"></strong><span id="missingReason" hidden></span></p>
-        <div class="supplier-links">
-          <a id="searchWeb" target="_blank" rel="noopener noreferrer">Search web ↗</a>
-          <a id="searchAdafruit" target="_blank" rel="noopener noreferrer">Adafruit ↗</a>
-          <a id="searchPololu" target="_blank" rel="noopener noreferrer">Pololu ↗</a>
-        </div>
-        <form id="submitProduct" hidden>
-          <input id="productUrl" type="url" placeholder="Paste Adafruit or Pololu product URL" aria-label="Supplier product URL" maxlength="700" required>
-          <button type="submit" id="submitScraper">Submit to scraper</button>
-        </form>
-      </section>
-      <nav id="hotbar" aria-label="Component hotbar"></nav>
-    </footer>
-  </main>
-  <dialog aria-labelledby="aiTitle" id="settings">
-    <div id="aiForm">
-      <div class="dialog-head"><h2 id="aiTitle">Codex bridge</h2><button id="closeSettings" type="button" aria-label="Close AI settings">×</button></div>
-      <p id="providerStatus" role="status">Checking the Canvas AI connection…</p>
-      <button id="connect" type="button">Check connection</button>
-    </div>
-  </dialog>
+  <p>Redirecting to <a href="../index.html">Blockcraft Pinout Lab</a>…</p>
 </body>
 </html>

@@ -53,7 +53,7 @@ test('ESP8266 MicroPython supports real FRC1 hardware PWM duty/frequency and A0 
 });
 
 test('interactive pushbutton, potentiometer, piezo buzzer, and series resistor work in canvas', () => {
-  const dom = new JSDOM(fs.readFileSync('dist/index.html', 'utf8'), { url: 'http://127.0.0.1:4173', runScripts: 'outside-only' });
+  const dom = new JSDOM(fs.readFileSync('dist/canvas.html', 'utf8'), { url: 'http://127.0.0.1:4173', runScripts: 'outside-only' });
   const w = dom.window;
   w.requestAnimationFrame = () => 0;
   w.cancelAnimationFrame = () => {};

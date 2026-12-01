@@ -5,7 +5,7 @@ const vm = require('node:vm');
 const { JSDOM } = (() => { try { return require('jsdom'); } catch { return require('../.qa/node_modules/jsdom'); } })();
 
 function boot(url = 'http://127.0.0.1:4173', fetchImpl) {
-  const dom = new JSDOM(fs.readFileSync('dist/index.html', 'utf8'), { url, runScripts: 'outside-only' });
+  const dom = new JSDOM(fs.readFileSync('dist/canvas.html', 'utf8'), { url, runScripts: 'outside-only' });
   const w = dom.window;
   w.requestAnimationFrame = () => 0;
   w.structuredClone = structuredClone;

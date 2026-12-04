@@ -8,8 +8,8 @@
     ".": "./index.mjs"
   },
   "bin": {
-    "microcontrollers-canvas-mcp": "./bin/mcc-mcp.mjs",
-    "mcc-mcp": "./bin/mcc-mcp.mjs"
+    "microcontrollers-canvas-mcp": "bin/mcc-mcp.mjs",
+    "mcc-mcp": "bin/mcc-mcp.mjs"
   },
   "files": [
     "bin/",
@@ -38,7 +38,7 @@
   ],
   "repository": {
     "type": "git",
-    "url": "https://github.com/Osaka-Research/microcontrollers-canvas.git",
+    "url": "git+https://github.com/Osaka-Research/microcontrollers-canvas.git",
     "directory": "packages/mcp"
   },
   "homepage": "https://osaka-research.github.io/microcontrollers-canvas/",

@@ -2,6 +2,155 @@
 
 A browser based canvas for connecting real microcontroller pins to recognizable components and exploring simple digital behavior. It is designed to explain physical connections in plain language.
 
+## AI Agent MCP Server (Circuit SVG, Validation & Simulation)
+
+MCC ships a zero-dependency Model Context Protocol (MCP) server over stdio (`npm run mcp` / `node scripts/mcc-mcp-server.mjs`) for AI agents such as Claude, Codex, Antigravity, Cursor, and Gemini CLI.
+
+### Setup
+
+Register the server in your MCP client config:
+
+```json
+{
+  "mcpServers": {
+    "microcontrollers-canvas": {
+      "command": "node",
+      "args": ["/path/to/microcontrollers-canvas/scripts/mcc-mcp-server.mjs"]
+    }
+  }
+}
+```
+
+Or run it directly from the repository root:
+
+```sh
+npm run mcp
+```
+
+Optional environment variables:
+- `LOCAL_COMPONENT_DB` — path to a local SQLite catalog database (defaults to `.research/adafruit/catalog.sqlite` if present).
+- `MCC_SHARE_BASE_URL` — base URL used for generated live SVG share links (defaults to `https://osaka-research.github.io/microcontrollers-canvas/`).
+
+### Available MCP Tools
+
+| Tool | Purpose |
+|---|---|
+| `mcc_render_circuit_svg` | Render **any** circuit diagram as a standalone, orthogonally routed SVG (IEEE 315 bridge hops, junction dots, net labels, ERC/DRC checks, `schematic` or 2-layer `pcb` view, `dark` or `light` theme, optional `powerFlags` & `.svg` file output). Works with MCC catalog parts, saved `projectId`, inline `project`, or arbitrary custom inline parts (`name` + `pins`). |
+| `mcc_search_parts` | Search MCC's verified component catalog (NodeMCU ESP8266, interactive sensors/actuators, and 350+ researched Adafruit parts) by keyword or category. |
+| `mcc_get_part` | Get full verified pinout, conductor groups, variants, wiring help, and datasheet links for a specific component ID. |
+| `mcc_build_and_validate_circuit` | Deterministically build and validate a catalog circuit against `RobotModel` rules; optionally save locally (`save`), push live to the open canvas (`pushToCanvas`), and return a rendered SVG + share link (`includeSvg`, `svgView`, `svgTheme`, `svgOutputPath`). |
+| `mcc_simulate_micropython` | Execute MicroPython on MCC's real Xtensa ESP8266 emulator with virtual `A0` ADC (`0..1`) and GPIO inputs; returns UART0 serial output, active GPIO states, and measured hardware PWM duty/frequency/pulse width. |
+| `mcc_export_wiring_guide` | Generate a printable Markdown Bill of Materials (BOM), pin-to-pin wiring table, and hardware safety checklist from a `projectId` or inline `project`. |
+| `mcc_list_projects` | List saved circuits in the local MCC SQLite projects library. |
+
+### MCP Usage Examples
+
+#### 1. Render any circuit diagram to SVG (custom or catalog parts)
+
+```json
+{
+  "name": "mcc_render_circuit_svg",
+  "arguments": {
+    "name": "ESP32-S3 Weather Station",
+    "view": "schematic",
+    "theme": "light",
+    "showNetLabels": true,
+    "powerFlags": false,
+    "outputPath": "./weather-station.svg",
+    "components": [
+      {
+        "id": "mcu",
+        "name": "ESP32-S3 DevKitC",
+        "category": "Microcontroller",
+        "pins": [
+          { "name": "3V3", "kind": "power", "side": "left" },
+          { "name": "GND", "kind": "ground", "side": "left" },
+          { "name": "GPIO21", "kind": "bidirectional", "side": "right" },
+          { "name": "GPIO22", "kind": "bidirectional", "side": "right" }
+        ]
+      },
+      { "id": "bme", "name": "BME280 Sensor", "category": "Sensor", "pins": ["VCC", "GND", "SDA", "SCL"] },
+      { "id": "oled", "name": "SSD1306 OLED", "category": "Display", "pins": ["VCC", "GND", "SDA", "SCL"] }
+    ],
+    "wires": [
+      { "from": "mcu", "fromPin": "3V3", "to": "bme", "toPin": "VCC" },
+      { "from": "mcu", "fromPin": "GND", "to": "bme", "toPin": "GND" },
+      { "from": "mcu", "fromPin": "3V3", "to": "oled", "toPin": "VCC" },
+      { "from": "mcu", "fromPin": "GND", "to": "oled", "toPin": "GND" },
+      { "from": "mcu", "fromPin": "GPIO21", "to": "bme", "toPin": "SDA" },
+      { "from": "mcu", "fromPin": "GPIO22", "to": "bme", "toPin": "SCL" },
+      { "from": "mcu", "fromPin": "GPIO21", "to": "oled", "toPin": "SDA" },
+      { "from": "mcu", "fromPin": "GPIO22", "to": "oled", "toPin": "SCL" }
+    ]
+  }
+}
+```
+
+Set `"view": "pcb"` for a 2-layer copper (`F.Cu` / `B.Cu` + vias) diagram, `"powerFlags": true` to replace long power/ground runs with schematic rail flags, or pass `"projectId": "<uuid>"` to render a saved MCC project.
+
+#### 2. Search and inspect verified catalog parts
+
+```json
+{ "name": "mcc_search_parts", "arguments": { "query": "servo", "limit": 10 } }
+```
+
+```json
+{ "name": "mcc_get_part", "arguments": { "id": "esp8266" } }
+```
+
+#### 3. Build, validate, save, push to canvas, and render SVG in one call
+
+```json
+{
+  "name": "mcc_build_and_validate_circuit",
+  "arguments": {
+    "name": "Safe Blink",
+    "components": [
+      { "type": "esp8266" },
+      { "type": "resistor", "ohms": 220 },
+      { "type": "led" }
+    ],
+    "wires": [
+      { "aComponent": 0, "aPin": 4, "bComponent": 1, "bPin": 0 },
+      { "aComponent": 1, "aPin": 1, "bComponent": 2, "bPin": 0 },
+      { "aComponent": 0, "aPin": 12, "bComponent": 2, "bPin": 1 }
+    ],
+    "micropythonScript": "from machine import Pin\nPin(2, Pin.OUT).value(1)",
+    "save": true,
+    "pushToCanvas": true,
+    "includeSvg": true,
+    "svgTheme": "dark",
+    "svgOutputPath": "./safe-blink.svg"
+  }
+}
+```
+
+Returns `valid`, `project`, `diagnostics`, `wiringGuide`, `svg`, `shareUrl`, and `svgPath`.
+
+#### 4. Simulate ESP8266 MicroPython firmware
+
+```json
+{
+  "name": "mcc_simulate_micropython",
+  "arguments": {
+    "code": "from machine import Pin, PWM, ADC\nprint('ADC:', ADC(0).read())\np = PWM(Pin(2), freq=200, duty=512)",
+    "adc": 0.5,
+    "gpioInputs": { "5": 1 },
+    "runMs": 250
+  }
+}
+```
+
+#### 5. Export Markdown wiring guide / BOM and list saved projects
+
+```json
+{ "name": "mcc_list_projects", "arguments": {} }
+```
+
+```json
+{ "name": "mcc_export_wiring_guide", "arguments": { "projectId": "<saved-project-uuid>" } }
+```
+
 ## Blockcraft Pinout
 
 Open **Game** from Microcontrollers Canvas or go to [the local pinout workbench](http://127.0.0.1:4173/game/pinout.html) after starting `npm start` on the device where Codex CLI is signed in. The bottom hotbar uses the Canvas component catalog. Tap a block to ask the local Codex bridge for its wiring. If a complete route needs an extra part, that block appears in the first slot. Tap the required blocks in order to draw the new wires alongside the ones already on the canvas. Tap a pad for its exact pin name and any visible wires. The bridge saves validated routes in the local catalog database. It rechecks saved routes against the catalog and available pins before asking Codex. Set `MCC_PINOUT_CODEX_MODEL` if you want the game to use a different model from your Codex CLI default.
@@ -46,28 +195,6 @@ ChatGPT plan sign-in is available in the local MCC app only. Install dependencie
 The GitHub Pages app keeps the API-key option. Hosted ChatGPT plan use is disabled until OpenAI approves remote use. Request access with the [Sign in with ChatGPT interest form](https://openai.com/form/sign-in-with-chatgpt-interest/), then provide the approved OAuth configuration and server-side protected token storage. The server searches relevant manufacturer references when the selected model and account allow web search; the app validates each build plan against its component and pin rules before applying it.
 
 The AI endpoint is `api/build.js`, deployed as a Vercel function with the static site in `dist/`. Deploy this repository to Vercel with the output directory set to `dist`; the function is available at `/api/build`. The GitHub Pages workflow serves static files only and cannot run this endpoint. To keep using GitHub Pages, set `window.CANVAS_AI_ENDPOINT` in `dist/ai-config.js` to the deployed server's HTTPS `/api/build` URL and set `CANVAS_ORIGIN` in the server deployment to `https://osaka-research.github.io`. If you use a custom Vercel domain, set `CANVAS_ORIGIN` to the exact site origin.
-
-## AI Agent MCP Server (SVG Circuit Diagrams, Validation & Simulation)
-
-MCC ships a Model Context Protocol (MCP) server over stdio (`npm run mcp` / `node scripts/mcc-mcp-server.mjs`) for AI agents such as Claude, Codex, Antigravity, Cursor, and Gemini CLI:
-
-```json
-{
-  "mcpServers": {
-    "microcontrollers-canvas": {
-      "command": "node",
-      "args": ["/path/to/microcontrollers-canvas/scripts/mcc-mcp-server.mjs"]
-    }
-  }
-}
-```
-
-Available MCP tools:
-- **`mcc_render_circuit_svg`**: Render **any** circuit diagram as a standalone, orthogonally routed SVG (using MCC's floorplan optimizer, Manhattan A* wire router, IEEE 315 bridge hops, same-net junction dots, net labels, and ERC/DRC checks). Accepts a saved `projectId`, inline `project`, or `components` + `wires` with either verified MCC catalog IDs or custom inline parts (`name` + `pins` array), supports `view: "schematic" | "pcb"`, `theme: "dark" | "light"`, `powerFlags`, optional `outputPath` (`.svg`), and returns a shareable live MCC SVG link for catalog-backed circuits.
-- **`mcc_search_parts`** / **`mcc_get_part`**: Search MCC's verified component catalog and inspect pinouts, variants, and datasheet references.
-- **`mcc_build_and_validate_circuit`**: Deterministically validate a circuit against `RobotModel` rules, optionally save locally, push live to the open canvas (`pushToCanvas: true`), and return an SVG in one call (`includeSvg: true`).
-- **`mcc_simulate_micropython`**: Run MicroPython scripts on MCC's real Xtensa ESP8266 emulator and read serial output, GPIO levels, and PWM duty/frequency.
-- **`mcc_export_wiring_guide`** / **`mcc_list_projects`**: Export a Markdown BOM + pin-to-pin wiring table + safety checklist, or list saved local projects.
 
 ## Database-backed component catalog
 

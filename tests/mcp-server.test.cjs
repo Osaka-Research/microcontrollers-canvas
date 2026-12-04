@@ -72,6 +72,7 @@ test('MCC MCP server handles initialize, catalog search, circuit validation, BOM
     'mcc_search_parts',
     'mcc_get_part',
     'mcc_build_and_validate_circuit',
+    'mcc_render_circuit_svg',
     'mcc_simulate_micropython',
     'mcc_export_wiring_guide',
     'mcc_list_projects'
@@ -134,6 +135,120 @@ test('MCC MCP server handles initialize, catalog search, circuit validation, BOM
 
   const guide = JSON.parse((await mcp.send('tools/call', { name: 'mcc_export_wiring_guide', arguments: { projectId: built.saved.id } })).result.content[0].text);
   assert.match(guide.markdown, /Safe Blink/);
+
+  // Render saved catalog circuit to standalone SVG + share URL + file output
+  const outSvgPath = path.join(tmpDir, 'safe-blink.svg');
+  const svgRes = await mcp.send('tools/call', {
+    name: 'mcc_render_circuit_svg',
+    arguments: { projectId: built.saved.id, outputPath: outSvgPath }
+  });
+  assert.notEqual(svgRes.result.isError, true);
+  const svgData = JSON.parse(svgRes.result.content[0].text);
+  assert.equal(svgData.view, 'schematic');
+  assert.equal(svgData.theme, 'dark');
+  assert.equal(svgData.nodeCount, 3);
+  assert.equal(svgData.wireCount, 3);
+  assert.equal(svgData.hasCustomParts, false);
+  assert.match(svgData.svg, /^<\?xml version="1\.0" encoding="UTF-8"\?>\n<svg /);
+  assert.match(svgData.svg, /Safe Blink/);
+  assert.match(svgData.svg, /data-ref="U1"/);
+  assert.match(svgData.svg, /data-ref="R1"/);
+  assert.match(svgData.svg, /data-ref="D1"/);
+  assert.match(svgData.svg, /class="wire"/);
+  assert.match(svgData.shareUrl, /^https:\/\/osaka-research\.github\.io\/microcontrollers-canvas\/\?p=[a-z0-9]+&view=svg#s=[zj]\./);
+  assert.equal(fs.readFileSync(outSvgPath, 'utf8'), svgData.svg);
+
+  // Render arbitrary custom circuit (non-catalog parts) using string component IDs & pin names, light PCB view + powerFlags
+  const customRes = await mcp.send('tools/call', {
+    name: 'mcc_render_circuit_svg',
+    arguments: {
+      name: 'ESP32-S3 Weather Station',
+      view: 'pcb',
+      theme: 'light',
+      powerFlags: true,
+      components: [
+        {
+          id: 'mcu',
+          name: 'ESP32-S3 DevKitC',
+          category: 'Microcontroller',
+          pins: [
+            { name: '3V3', kind: 'power', side: 'left' },
+            { name: 'GND', kind: 'ground', side: 'left' },
+            { name: 'GPIO21', kind: 'bidirectional', side: 'right' },
+            { name: 'GPIO22', kind: 'bidirectional', side: 'right' }
+          ]
+        },
+        {
+          id: 'bme',
+          name: 'BME280 Sensor',
+          category: 'Sensor',
+          pins: ['VCC', 'GND', 'SDA', 'SCL']
+        },
+        {
+          id: 'oled',
+          name: 'SSD1306 OLED',
+          category: 'Display',
+          pins: ['VCC', 'GND', 'SDA', 'SCL']
+        }
+      ],
+      wires: [
+        { from: 'mcu', fromPin: '3V3', to: 'bme', toPin: 'VCC' },
+        { from: 'mcu', fromPin: 'GND', to: 'bme', toPin: 'GND' },
+        { from: 'mcu', fromPin: '3V3', to: 'oled', toPin: 'VCC' },
+        { from: 'mcu', fromPin: 'GND', to: 'oled', toPin: 'GND' },
+        { from: 'mcu', fromPin: 'GPIO21', to: 'bme', toPin: 'SDA' },
+        { from: 'mcu', fromPin: 'GPIO22', to: 'bme', toPin: 'SCL' },
+        { from: 'mcu', fromPin: 'GPIO21', to: 'oled', toPin: 'SDA' },
+        { from: 'mcu', fromPin: 'GPIO22', to: 'oled', toPin: 'SCL' }
+      ]
+    }
+  });
+  assert.notEqual(customRes.result.isError, true);
+  const customData = JSON.parse(customRes.result.content[0].text);
+  assert.equal(customData.hasCustomParts, true);
+  assert.equal(customData.view, 'pcb');
+  assert.equal(customData.theme, 'light');
+  assert.equal(customData.nodeCount, 3);
+  assert.equal(customData.wireCount, 8);
+  assert.match(customData.svg, /ESP32-S3 Weather Station/);
+  assert.match(customData.svg, /F\.Cu \(Horiz\)/);
+  assert.match(customData.svg, /B\.Cu \(Vert\)/);
+  assert.match(customData.svg, /class="power-flag"/);
+  assert.match(customData.svg, /#fbfcf9/);
+
+  // Reject non-.svg outputPath
+  const badPathRes = await mcp.send('tools/call', {
+    name: 'mcc_render_circuit_svg',
+    arguments: { projectId: built.saved.id, outputPath: path.join(tmpDir, 'bad.txt') }
+  });
+  assert.equal(badPathRes.result.isError, true);
+  assert.match(badPathRes.result.content[0].text, /must end with \.svg/);
+
+  // Build + validate + includeSvg in one MCP call
+  const oneShotRes = await mcp.send('tools/call', {
+    name: 'mcc_build_and_validate_circuit',
+    arguments: {
+      name: 'One-Shot Blink',
+      components: [
+        { type: 'esp8266' },
+        { type: 'resistor', ohms: 330 },
+        { type: 'led' }
+      ],
+      wires: [
+        { aComponent: 0, aPin: 4, bComponent: 1, bPin: 0 },
+        { aComponent: 1, aPin: 1, bComponent: 2, bPin: 0 },
+        { aComponent: 0, aPin: 12, bComponent: 2, bPin: 1 }
+      ],
+      includeSvg: true,
+      svgTheme: 'light'
+    }
+  });
+  assert.notEqual(oneShotRes.result.isError, true);
+  const oneShot = JSON.parse(oneShotRes.result.content[0].text);
+  assert.match(oneShot.svg, /<svg xmlns="http:\/\/www\.w3\.org\/2000\/svg"/);
+  assert.match(oneShot.svg, /330 Ω/);
+  assert.ok(oneShot.svgWidth > 400 && oneShot.svgHeight > 200);
+  assert.ok(oneShot.shareUrl);
 
   // Real MicroPython simulation over MCP with A0 ADC=0.5 + FRC1 PWM on D4 (GPIO2)
   const simRes = await mcp.send('tools/call', {

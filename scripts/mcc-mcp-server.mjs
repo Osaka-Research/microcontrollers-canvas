@@ -3,8 +3,9 @@
  * MCC MCP Server (Model Context Protocol, JSON-RPC 2.0 over stdio).
  * Lets AI agents (Claude, Codex, Antigravity, Cursor, Gemini CLI) search MCC's
  * verified component catalog, validate circuits against RobotModel, run real
- * ESP8266 MicroPython simulations, export wiring guides/BOMs, and push live
- * circuits onto the user's open MCC blueprint canvas.
+ * ESP8266 MicroPython simulations, render standalone SVG circuit diagrams (for
+ * catalog parts or arbitrary custom parts), export wiring guides/BOMs, and push
+ * live circuits onto the user's open MCC blueprint canvas.
  */
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
@@ -13,6 +14,7 @@ import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 import { DatabaseSync } from 'node:sqlite';
+import { renderCircuitSvg } from './circuit-svg-renderer.mjs';
 
 const require = createRequire(import.meta.url);
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -25,11 +27,13 @@ if (!process.env.LOCAL_COMPONENT_DB && fs.existsSync(path.join(DATA_DIR, 'catalo
 
 const ComponentRegistry = require('../dist/component-registry.js');
 const RobotModel = require('../dist/model.js');
+const BlockcraftEDA = require('../dist/game/pinout-eda.js');
 const initialCatalog = require('./initial-component-catalog.cjs');
 const { publishedCatalog } = require('../api/lib/catalog.js');
 
-const SERVER_INFO = { name: 'microcontrollers-canvas', version: '1.0.0' };
+const SERVER_INFO = { name: 'microcontrollers-canvas', version: '1.1.0' };
 const PROTOCOL_VERSION = '2024-11-05';
+const DEFAULT_SHARE_BASE_URL = 'https://osaka-research.github.io/microcontrollers-canvas/';
 
 async function loadCatalog() {
   try {
@@ -201,6 +205,48 @@ function pushLiveCanvas(project) {
   const payload = { version: Date.now(), updatedAt: new Date().toISOString(), project };
   fs.writeFileSync(LIVE_CANVAS_FILE, JSON.stringify(payload), 'utf8');
   return payload.version;
+}
+
+function loadSavedProject(projectId) {
+  const dbPath = process.env.LOCAL_COMPONENT_DB;
+  if (!dbPath) throw new Error('LOCAL_COMPONENT_DB is not configured.');
+  const db = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    const row = db.prepare('SELECT project FROM user_projects WHERE id = ?').get(String(projectId));
+    if (!row) throw new Error(`Project "${projectId}" not found.`);
+    return JSON.parse(String(row.project));
+  } finally {
+    db.close();
+  }
+}
+
+function writeSvgFile(outputPath, svg) {
+  if (typeof outputPath !== 'string' || !outputPath.trim()) {
+    throw new Error('outputPath must be a non-empty file path ending in .svg.');
+  }
+  const resolved = path.resolve(outputPath.trim());
+  if (!resolved.toLowerCase().endsWith('.svg')) {
+    throw new Error('outputPath must end with .svg.');
+  }
+  fs.mkdirSync(path.dirname(resolved), { recursive: true });
+  fs.writeFileSync(resolved, svg, 'utf8');
+  return resolved;
+}
+
+async function buildShareUrl(project) {
+  try {
+    const { projectId, token } = await BlockcraftEDA.encodeSharePayload({
+      name: project.name || 'Agent Circuit',
+      project
+    });
+    const base = new URL(process.env.MCC_SHARE_BASE_URL || DEFAULT_SHARE_BASE_URL);
+    base.searchParams.set('p', projectId);
+    base.searchParams.set('view', 'svg');
+    base.hash = `s=${token}`;
+    return base.href;
+  } catch {
+    return null;
+  }
 }
 
 function formatWiringGuide(project, catalog) {
@@ -439,7 +485,86 @@ const TOOLS = [
         },
         micropythonScript: { type: 'string', description: 'Optional MicroPython script to attach to any NodeMCU ESP8266 in the circuit' },
         save: { type: 'boolean', description: 'Persist project to local MCC SQLite library' },
-        pushToCanvas: { type: 'boolean', description: 'Push circuit live onto the open MCC browser blueprint canvas' }
+        pushToCanvas: { type: 'boolean', description: 'Push circuit live onto the open MCC browser blueprint canvas' },
+        includeSvg: { type: 'boolean', description: 'Also render and return a standalone routed SVG circuit diagram in the response' },
+        svgView: { type: 'string', enum: ['schematic', 'pcb'], description: 'SVG rendering mode when includeSvg is true (default "schematic")' },
+        svgTheme: { type: 'string', enum: ['dark', 'light'], description: 'SVG color theme when includeSvg is true (default "dark")' },
+        svgOutputPath: { type: 'string', description: 'Optional local .svg path to write the rendered diagram to disk' }
+      }
+    }
+  },
+  {
+    name: 'mcc_render_circuit_svg',
+    description: 'Render any circuit diagram as a standalone, orthogonally routed SVG (with IEEE 315 bridge hops, same-net junction dots, net labels, ERC/DRC checks, and optional 2-layer PCB view). Accepts a saved projectId, inline project JSON, or components + wires using either verified MCC catalog IDs or custom inline parts with explicit pins (so any circuit can be drawn).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        name: { type: 'string', description: 'Diagram title (max 80 chars)' },
+        projectId: { type: 'string', description: 'UUID of a saved local MCC project' },
+        project: { type: 'object', description: 'Inline MCC project object ({ name, nodes, wires })' },
+        components: {
+          type: 'array',
+          description: 'List of catalog components (by type) and/or custom inline components (with name + pins array)',
+          items: {
+            type: 'object',
+            properties: {
+              id: { type: 'string', description: 'Optional component identifier referenced by wires (e.g. "mcu", "r1", "led1")' },
+              type: { type: 'string', description: 'MCC catalog component ID (e.g. "esp8266", "resistor", "led", "servo") or custom type key' },
+              name: { type: 'string', description: 'Display name for custom components' },
+              label: { type: 'string', description: 'Short header label override' },
+              subtitle: { type: 'string', description: 'Optional subtitle (e.g. "3.3V I2C sensor")' },
+              category: { type: 'string', description: 'Optional category (e.g. "Microcontroller", "Sensor", "Power")' },
+              pack: { type: 'string', description: 'Variant ID for catalog components with variants (e.g. battery packs)' },
+              ohms: { type: 'number', description: 'Resistor value in ohms' },
+              value: { type: 'number', description: 'Potentiometer initial 0..1 value' },
+              pins: {
+                type: 'array',
+                description: 'Required for custom parts not in MCC catalog. Each entry can be a pin name string or { name, kind?, side? }.',
+                items: {
+                  oneOf: [
+                    { type: 'string' },
+                    {
+                      type: 'object',
+                      required: ['name'],
+                      properties: {
+                        name: { type: 'string' },
+                        id: { type: 'string' },
+                        kind: { type: 'string', description: 'Pin kind (output, input, drive-input, power, ground, power-input, ground-input, bidirectional, passive-signal, reserved)' },
+                        side: { type: 'string', enum: ['left', 'right'] }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        },
+        wires: {
+          type: 'array',
+          description: 'Pin-to-pin connections. Endpoints can reference components by index or id, and pins by integer index or pin name.',
+          items: {
+            type: 'object',
+            properties: {
+              aComponent: { description: 'Source component index (integer) or id (string)' },
+              aPin: { description: 'Source pin index (integer) or pin name (string, e.g. "D4" or "SDA")' },
+              bComponent: { description: 'Target component index (integer) or id (string)' },
+              bPin: { description: 'Target pin index (integer) or pin name (string, e.g. "ANODE" or "GND")' },
+              from: { description: 'Alias for aComponent' },
+              fromPin: { description: 'Alias for aPin' },
+              to: { description: 'Alias for bComponent' },
+              toPin: { description: 'Alias for bPin' },
+              color: { type: 'string', description: 'Optional hex color override (e.g. "#22c55e")' },
+              label: { type: 'string', description: 'Optional custom net label override' }
+            }
+          }
+        },
+        view: { type: 'string', enum: ['schematic', 'pcb'], description: 'Diagram style: "schematic" (default) or "pcb" (2-layer F.Cu/B.Cu with vias)' },
+        theme: { type: 'string', enum: ['dark', 'light'], description: 'Color theme: "dark" (MCC blueprint, default) or "light" (print-ready white sheet)' },
+        showNetLabels: { type: 'boolean', description: 'Show non-overlapping net badges along wires (default true)' },
+        powerFlags: { type: 'boolean', description: 'Replace power/GND bus wires with schematic rail flags (default false)' },
+        showRefDesignators: { type: 'boolean', description: 'Show reference designator pills like U1, R1, D1 (default true)' },
+        validate: { type: 'boolean', description: 'Enforce strict RobotModel wire rules on catalog-only circuits (default true)' },
+        outputPath: { type: 'string', description: 'Optional local .svg file path to write the rendered SVG to disk' }
       }
     }
   },
@@ -512,7 +637,7 @@ async function callTool(name, args = {}) {
     const { project, diagnostics } = buildValidatedProject(args, catalog);
     const saved = args.save ? saveProjectLocal(project) : null;
     const liveVersion = args.pushToCanvas ? pushLiveCanvas(project) : null;
-    return {
+    const result = {
       valid: true,
       project,
       diagnostics,
@@ -520,6 +645,60 @@ async function callTool(name, args = {}) {
       pushedToCanvas: !!liveVersion,
       liveVersion,
       wiringGuide: formatWiringGuide(project, catalog)
+    };
+    if (args.includeSvg || args.svgOutputPath) {
+      const rendered = renderCircuitSvg({
+        project,
+        catalog,
+        view: args.svgView || 'schematic',
+        theme: args.svgTheme || 'dark'
+      });
+      result.svg = rendered.svg;
+      result.svgWidth = rendered.width;
+      result.svgHeight = rendered.height;
+      result.shareUrl = await buildShareUrl(project);
+      if (args.svgOutputPath) {
+        result.svgPath = writeSvgFile(args.svgOutputPath, rendered.svg);
+      }
+    }
+    return result;
+  }
+
+  if (name === 'mcc_render_circuit_svg') {
+    let project = args.project;
+    if (!project && args.projectId) {
+      project = loadSavedProject(args.projectId);
+    }
+    const rendered = renderCircuitSvg({
+      project,
+      components: args.components,
+      wires: args.wires,
+      name: args.name,
+      catalog,
+      view: args.view || 'schematic',
+      theme: args.theme || 'dark',
+      showNetLabels: args.showNetLabels !== false,
+      powerFlags: Boolean(args.powerFlags),
+      showRefDesignators: args.showRefDesignators !== false,
+      validate: args.validate !== false
+    });
+    const writtenPath = args.outputPath ? writeSvgFile(args.outputPath, rendered.svg) : null;
+    const shareUrl = !rendered.hasCustomParts ? await buildShareUrl(rendered.project) : null;
+    return {
+      name: rendered.name,
+      view: rendered.view,
+      theme: rendered.theme,
+      width: rendered.width,
+      height: rendered.height,
+      nodeCount: rendered.nodeCount,
+      wireCount: rendered.wireCount,
+      netCount: rendered.netCount,
+      nets: rendered.nets,
+      erc: rendered.erc,
+      hasCustomParts: rendered.hasCustomParts,
+      ...(writtenPath ? { outputPath: writtenPath } : {}),
+      ...(shareUrl ? { shareUrl } : {}),
+      svg: rendered.svg
     };
   }
 
@@ -530,16 +709,7 @@ async function callTool(name, args = {}) {
   if (name === 'mcc_export_wiring_guide') {
     let project = args.project;
     if (!project && args.projectId) {
-      const dbPath = process.env.LOCAL_COMPONENT_DB;
-      if (!dbPath) throw new Error('LOCAL_COMPONENT_DB is not configured.');
-      const db = new DatabaseSync(dbPath, { readOnly: true });
-      try {
-        const row = db.prepare('SELECT project FROM user_projects WHERE id = ?').get(String(args.projectId));
-        if (!row) throw new Error(`Project "${args.projectId}" not found.`);
-        project = JSON.parse(String(row.project));
-      } finally {
-        db.close();
-      }
+      project = loadSavedProject(args.projectId);
     }
     if (!project || !Array.isArray(project.nodes) || !Array.isArray(project.wires)) {
       throw new Error('Provide either a valid projectId or inline project object.');
@@ -687,4 +857,4 @@ function startStdio() {
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) startStdio();
 
-export { TOOLS, callTool, buildValidatedProject, simulateMicroPython, formatWiringGuide };
+export { TOOLS, callTool, buildValidatedProject, simulateMicroPython, formatWiringGuide, renderCircuitSvg };

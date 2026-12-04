@@ -47,6 +47,28 @@ The GitHub Pages app keeps the API-key option. Hosted ChatGPT plan use is disabl
 
 The AI endpoint is `api/build.js`, deployed as a Vercel function with the static site in `dist/`. Deploy this repository to Vercel with the output directory set to `dist`; the function is available at `/api/build`. The GitHub Pages workflow serves static files only and cannot run this endpoint. To keep using GitHub Pages, set `window.CANVAS_AI_ENDPOINT` in `dist/ai-config.js` to the deployed server's HTTPS `/api/build` URL and set `CANVAS_ORIGIN` in the server deployment to `https://osaka-research.github.io`. If you use a custom Vercel domain, set `CANVAS_ORIGIN` to the exact site origin.
 
+## AI Agent MCP Server (SVG Circuit Diagrams, Validation & Simulation)
+
+MCC ships a Model Context Protocol (MCP) server over stdio (`npm run mcp` / `node scripts/mcc-mcp-server.mjs`) for AI agents such as Claude, Codex, Antigravity, Cursor, and Gemini CLI:
+
+```json
+{
+  "mcpServers": {
+    "microcontrollers-canvas": {
+      "command": "node",
+      "args": ["/path/to/microcontrollers-canvas/scripts/mcc-mcp-server.mjs"]
+    }
+  }
+}
+```
+
+Available MCP tools:
+- **`mcc_render_circuit_svg`**: Render **any** circuit diagram as a standalone, orthogonally routed SVG (using MCC's floorplan optimizer, Manhattan A* wire router, IEEE 315 bridge hops, same-net junction dots, net labels, and ERC/DRC checks). Accepts a saved `projectId`, inline `project`, or `components` + `wires` with either verified MCC catalog IDs or custom inline parts (`name` + `pins` array), supports `view: "schematic" | "pcb"`, `theme: "dark" | "light"`, `powerFlags`, optional `outputPath` (`.svg`), and returns a shareable live MCC SVG link for catalog-backed circuits.
+- **`mcc_search_parts`** / **`mcc_get_part`**: Search MCC's verified component catalog and inspect pinouts, variants, and datasheet references.
+- **`mcc_build_and_validate_circuit`**: Deterministically validate a circuit against `RobotModel` rules, optionally save locally, push live to the open canvas (`pushToCanvas: true`), and return an SVG in one call (`includeSvg: true`).
+- **`mcc_simulate_micropython`**: Run MicroPython scripts on MCC's real Xtensa ESP8266 emulator and read serial output, GPIO levels, and PWM duty/frequency.
+- **`mcc_export_wiring_guide`** / **`mcc_list_projects`**: Export a Markdown BOM + pin-to-pin wiring table + safety checklist, or list saved local projects.
+
 ## Database-backed component catalog
 
 The browser does not bundle component definitions. It loads published records from `/api/components`; the server reads Supabase Postgres using `SUPABASE_URL` and `SUPABASE_SECRET_KEY`. Component images can use Supabase Storage paths in `assetPath`. Keep the secret key in the Vercel server environment only. The database migration is `supabase/migrations/20261126_component_catalog.sql`.

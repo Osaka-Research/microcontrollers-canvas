@@ -43,6 +43,19 @@ Optional environment variables:
 | `mcc_export_wiring_guide` | Generate a printable Markdown Bill of Materials (BOM), pin-to-pin wiring table, and hardware safety checklist from a `projectId` or inline `project`. |
 | `mcc_list_projects` | List saved circuits in the local MCC SQLite projects library. |
 
+### Generated SVG Examples
+
+All diagrams below were generated directly by `mcc_render_circuit_svg` (zero manual coordinates):
+
+#### Safe Blink — Validated Catalog Schematic (Dark Theme)
+![Safe Blink (NodeMCU + 220Ω + LED) schematic](docs/examples/safe-blink-schematic-dark.svg)
+
+#### ESP32-S3 Weather Station — Custom Inline Parts (Light Theme)
+![ESP32-S3 Weather Station schematic](docs/examples/esp32-weather-station-light.svg)
+
+#### TB6612FNG Motor Driver — 2-Layer PCB View with Power/GND Flags (Dark Theme)
+![Motor Driver 2-Layer PCB (TB6612FNG)](docs/examples/rover-motor-pcb-dark.svg)
+
 ### MCP Usage Examples
 
 #### 1. Render any circuit diagram to SVG (custom or catalog parts)

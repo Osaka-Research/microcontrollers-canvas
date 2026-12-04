@@ -621,16 +621,16 @@ function renderCircuitSvg({
 
     const rows = Math.max(leftPins.length, rightPins.length, 2);
     const leftTextW = leftPins.length
-      ? Math.max(...leftPins.map(p => String(p.pin.name || '').length)) * CHAR_W + 16
-      : 10;
+      ? Math.max(...leftPins.map(p => String(p.pin.name || '').length)) * CHAR_W + 20
+      : 12;
     const rightTextW = rightPins.length
-      ? Math.max(...rightPins.map(p => String(p.pin.name || '').length)) * CHAR_W + 16
-      : 10;
-    const glyphW = 54;
+      ? Math.max(...rightPins.map(p => String(p.pin.name || '').length)) * CHAR_W + 20
+      : 12;
+    const glyphW = 58;
     const refBadgeW = showRefDesignators ? (ref.length * 6.8 + 18) : 0;
     const titleMinW = displayTitle.length * 7.2 + refBadgeW + 28;
     const subMinW = subtitle ? subtitle.length * 6.0 + 28 : 0;
-    const w = Math.ceil(Math.max(156, leftTextW + glyphW + rightTextW, titleMinW, subMinW));
+    const w = Math.ceil(Math.max(164, leftTextW + glyphW + rightTextW, titleMinW, subMinW));
     const headerH = subtitle ? HEADER_H + 11 : HEADER_H;
     const h = headerH + BODY_PAD_Y * 2 + rows * PIN_ROW_H;
 
@@ -644,6 +644,8 @@ function renderCircuitSvg({
       pins,
       leftPins,
       rightPins,
+      leftTextW,
+      rightTextW,
       headerH,
       w,
       h,
@@ -888,9 +890,12 @@ function renderCircuitSvg({
 
   const PAD = 36;
   const TOP_BAR_H = 44;
+  const title = proj.name || 'Circuit Diagram';
+  const legendReservedW = resolvedView === 'pcb' ? 250 : 210;
+  const minTitleBarW = Math.ceil(title.length * 8.6 + legendReservedW + 64);
   const vx = Math.floor(minX - PAD);
   const vy = Math.floor(minY - PAD - TOP_BAR_H);
-  const vw = Math.max(460, Math.ceil((maxX - minX) + PAD * 2));
+  const vw = Math.max(460, minTitleBarW, Math.ceil((maxX - minX) + PAD * 2));
   const vh = Math.max(240, Math.ceil((maxY - minY) + PAD * 2 + TOP_BAR_H));
 
   // Render cards SVG
@@ -937,9 +942,11 @@ function renderCircuitSvg({
       );
     }
 
-    // Center schematic glyph box
+    // Center schematic glyph box inside the clear space between left & right pin labels
     const glyphSize = 42;
-    const gcx = card.x + card.w / 2;
+    const freeLeft = card.x + card.leftTextW;
+    const freeRight = card.x + card.w - card.rightTextW;
+    const gcx = (freeLeft + freeRight) / 2;
     const gcy = card.y + card.headerH + (card.h - card.headerH) / 2;
     parts.push(
       `<rect x="${fmt(gcx - glyphSize / 2)}" y="${fmt(gcy - glyphSize / 2)}" width="${glyphSize}" height="${glyphSize}" rx="5" ` +
@@ -1068,7 +1075,6 @@ function renderCircuitSvg({
     );
   }
 
-  const title = proj.name || 'Circuit Diagram';
   const legendY = vy + 26;
   const legendX = vx + vw - 22;
   const legendMarkup = resolvedView === 'pcb'

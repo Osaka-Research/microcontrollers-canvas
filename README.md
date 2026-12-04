@@ -8,7 +8,20 @@ MCC ships a zero-dependency Model Context Protocol (MCP) server over stdio (`npm
 
 ### Setup
 
-Register the server in your MCP client config:
+Use the zero-dependency npm package (`microcontrollers-canvas-mcp`, bundles 700+ verified parts) in your MCP client config:
+
+```json
+{
+  "mcpServers": {
+    "microcontrollers-canvas": {
+      "command": "npx",
+      "args": ["-y", "microcontrollers-canvas-mcp"]
+    }
+  }
+}
+```
+
+Or run directly from a local clone of this repository:
 
 ```json
 {
@@ -21,10 +34,12 @@ Register the server in your MCP client config:
 }
 ```
 
-Or run it directly from the repository root:
+Or run locally / build the publishable npm package:
 
 ```sh
-npm run mcp
+npm run mcp             # start MCP server over stdio
+npm run build:mcp-pkg   # assemble packages/mcp/runtime
+cd packages/mcp && npm publish --access public
 ```
 
 Optional environment variables:

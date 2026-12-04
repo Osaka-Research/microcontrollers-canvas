@@ -268,3 +268,85 @@ test('MCC MCP server handles initialize, catalog search, circuit validation, BOM
   assert.ok(d4.freqHz >= 180 && d4.freqHz <= 220, `Expected ~200 Hz, got ${d4.freqHz}`);
   assert.ok(d4.duty >= 0.44 && d4.duty <= 0.56, `Expected ~0.50 duty, got ${d4.duty}`);
 });
+
+test('packaged microcontrollers-canvas-mcp npm tarball runs standalone outside repo with bundled catalog and SVG export', async t => {
+  const { execFileSync } = require('node:child_process');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mcc-mcp-pkg-'));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+  const pkgDir = path.resolve('packages/mcp');
+  const tgzName = execFileSync('npm', ['pack', '--pack-destination', tmpDir], {
+    cwd: pkgDir,
+    encoding: 'utf8'
+  }).trim().split('\n').pop().trim();
+  const tgzPath = path.join(tmpDir, tgzName);
+  assert.ok(fs.existsSync(tgzPath), `Expected packed tarball at ${tgzPath}`);
+
+  const extractDir = path.join(tmpDir, 'unpacked');
+  fs.mkdirSync(extractDir, { recursive: true });
+  execFileSync('tar', ['-xzf', tgzPath, '-C', extractDir]);
+
+  const binPath = path.join(extractDir, 'package', 'bin', 'mcc-mcp.mjs');
+  assert.ok(fs.existsSync(binPath), 'Expected unpacked bin/mcc-mcp.mjs');
+
+  const verOut = execFileSync(process.execPath, [binPath, '--version'], { cwd: tmpDir, encoding: 'utf8' });
+  assert.match(verOut, /microcontrollers-canvas-mcp v\d+\.\d+\.\d+/);
+
+  const helpOut = execFileSync(process.execPath, [binPath, '--help'], { cwd: tmpDir, encoding: 'utf8' });
+  assert.match(helpOut, /mcc_render_circuit_svg/);
+
+  // Spawn unpacked binary from tmpDir with NO LOCAL_COMPONENT_DB so it uses bundled 700+ part catalog
+  const child = spawn(process.execPath, [binPath], {
+    cwd: tmpDir,
+    env: { ...process.env, LOCAL_COMPONENT_DB: '' },
+    stdio: ['pipe', 'pipe', 'pipe']
+  });
+  let buf = '';
+  const pending = new Map();
+  child.stdout.on('data', chunk => {
+    buf += chunk.toString('utf8');
+    let nl;
+    while ((nl = buf.indexOf('\n')) !== -1) {
+      const line = buf.slice(0, nl).trim();
+      buf = buf.slice(nl + 1);
+      if (!line) continue;
+      const msg = JSON.parse(line);
+      const resolve = pending.get(msg.id);
+      if (resolve) { pending.delete(msg.id); resolve(msg); }
+    }
+  });
+  let nextId = 1;
+  const send = (method, params) => {
+    const id = nextId++;
+    const p = new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`Timeout waiting for ${method}`)), 15000);
+      pending.set(id, msg => { clearTimeout(timer); resolve(msg); });
+    });
+    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+    return p;
+  };
+  t.after(() => { child.stdin.end(); child.kill(); });
+
+  const init = await send('initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'pkg-test', version: '1.0' } });
+  assert.equal(init.result.serverInfo.name, 'microcontrollers-canvas');
+
+  const search = JSON.parse((await send('tools/call', { name: 'mcc_search_parts', arguments: { query: 'feather', limit: 5 } })).result.content[0].text);
+  assert.ok(search.totalCatalog >= 500, `Expected bundled 500+ parts, got ${search.totalCatalog}`);
+  assert.ok(search.parts.length > 0, 'Expected Feather boards in bundled catalog');
+
+  const rendered = JSON.parse((await send('tools/call', {
+    name: 'mcc_render_circuit_svg',
+    arguments: {
+      name: 'Standalone Tarball Test',
+      components: [{ type: 'esp8266' }, { type: 'resistor', ohms: 220 }, { type: 'led' }],
+      wires: [
+        { aComponent: 0, aPin: 'D4', bComponent: 1, bPin: 0 },
+        { aComponent: 1, aPin: 1, bComponent: 2, bPin: 'ANODE +' },
+        { aComponent: 0, aPin: 12, bComponent: 2, bPin: 'CATHODE −' }
+      ]
+    }
+  })).result.content[0].text);
+  assert.match(rendered.svg, /^<\?xml version="1\.0" encoding="UTF-8"\?>\n<svg /);
+  assert.equal(rendered.nodeCount, 3);
+  assert.equal(rendered.wireCount, 3);
+});

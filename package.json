@@ -8,6 +8,7 @@
     "build:siwc": "node ./node_modules/typescript/bin/tsc -p vendor/siwc-local/tsconfig.json",
     "start": "node scripts/serve-local-canvas.mjs",
     "mcp": "node scripts/mcc-mcp-server.mjs",
+    "build:mcp-pkg": "node scripts/build-mcp-package.mjs",
     "test": "node --test tests/*.test.cjs",
     "typecheck": "node ./node_modules/typescript/bin/tsc --noEmit",
     "worker:adafruit": "node scripts/adafruit-catalog-worker.mjs",

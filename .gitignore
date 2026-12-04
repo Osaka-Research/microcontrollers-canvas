@@ -7,3 +7,5 @@ node_modules/
 .env
 .env.*
 !.env.example
+packages/mcp/runtime/
+packages/mcp/*.tgz

@@ -35,11 +35,28 @@ const SERVER_INFO = { name: 'microcontrollers-canvas', version: '1.1.0' };
 const PROTOCOL_VERSION = '2024-11-05';
 const DEFAULT_SHARE_BASE_URL = 'https://osaka-research.github.io/microcontrollers-canvas/';
 
+let bundledPinoutCatalogCache = null;
+function loadBundledPinoutCatalog() {
+  if (bundledPinoutCatalogCache) return bundledPinoutCatalogCache;
+  const pinoutDataPath = path.join(ROOT, 'dist', 'game', 'pinout-data.json');
+  if (fs.existsSync(pinoutDataPath)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(pinoutDataPath, 'utf8'));
+      if (Array.isArray(parsed?.definitions) && parsed.definitions.length) {
+        bundledPinoutCatalogCache = parsed.definitions.filter(d => d && d.enabled !== false && Array.isArray(d.pins));
+        return bundledPinoutCatalogCache;
+      }
+    } catch { /* fall back to initial catalog */ }
+  }
+  bundledPinoutCatalogCache = initialCatalog.filter(d => d.enabled !== false);
+  return bundledPinoutCatalogCache;
+}
+
 async function loadCatalog() {
   try {
     return await publishedCatalog();
   } catch {
-    return initialCatalog.filter(d => d.enabled !== false);
+    return loadBundledPinoutCatalog();
   }
 }
 
@@ -857,4 +874,4 @@ function startStdio() {
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) startStdio();
 
-export { TOOLS, callTool, buildValidatedProject, simulateMicroPython, formatWiringGuide, renderCircuitSvg };
+export { TOOLS, callTool, buildValidatedProject, simulateMicroPython, formatWiringGuide, renderCircuitSvg, startStdio };

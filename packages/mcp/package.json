@@ -1,0 +1,53 @@
+{
+  "name": "microcontrollers-canvas-mcp",
+  "version": "1.1.0",
+  "description": "Zero-dependency MCP server for AI agents to render circuit diagram SVGs (catalog & custom parts), validate microcontroller wiring, export BOMs, and emulate ESP8266 MicroPython.",
+  "type": "module",
+  "main": "./index.mjs",
+  "exports": {
+    ".": "./index.mjs"
+  },
+  "bin": {
+    "microcontrollers-canvas-mcp": "./bin/mcc-mcp.mjs",
+    "mcc-mcp": "./bin/mcc-mcp.mjs"
+  },
+  "files": [
+    "bin/",
+    "index.mjs",
+    "runtime/",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "circuit",
+    "svg",
+    "schematic",
+    "pcb",
+    "microcontroller",
+    "esp8266",
+    "esp32",
+    "arduino",
+    "electronics",
+    "eda",
+    "micropython",
+    "ai-agent"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Osaka-Research/microcontrollers-canvas.git",
+    "directory": "packages/mcp"
+  },
+  "homepage": "https://osaka-research.github.io/microcontrollers-canvas/",
+  "bugs": {
+    "url": "https://github.com/Osaka-Research/microcontrollers-canvas/issues"
+  },
+  "author": "Osaka Research",
+  "license": "MIT",
+  "scripts": {
+    "prepack": "node -e \"import('node:fs').then(async fs => { if (fs.existsSync('../../scripts/build-mcp-package.mjs')) { const m = await import('../../scripts/build-mcp-package.mjs'); m.buildMcpPackage(); } })\""
+  }
+}
